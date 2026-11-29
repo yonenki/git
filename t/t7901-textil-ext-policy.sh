@@ -125,7 +125,7 @@ test_expect_success MINGW 'path with a trailing dot: fatal error' '
 			TEXTIL_GIT_EXT_POLICY_PATH="$(cd .. && pwd)/policy-dot.json." \
 			TEXTIL_GIT_EXT_POLICY_VERSION=v1 \
 			git status 2>err &&
-		grep "unable to read policy file.*/policy-dot.json.'\'': No such file or directory" err
+		test_grep "unable to read policy file.*/policy-dot.json.'\'': No such file or directory" err
 	)
 '
 
