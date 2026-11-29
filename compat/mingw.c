@@ -284,19 +284,29 @@ int core_fscache;
 
 int are_long_paths_enabled(void)
 {
-	/* default to `false` during initialization */
+	/*
+	 * Until the configuration is read (startup, repository setup, and the
+	 * reading of the configuration files itself, where the command line
+	 * comes last), paths of MAX_PATH characters or more are opened with
+	 * "\\?\": this Git is run by Textil, always with core.longpaths=true,
+	 * and those steps open files in git directories longer than MAX_PATH
+	 * minus their name (HEAD, objects, refs, commondir, config,
+	 * alternates). Shorter paths are not affected. Once the configuration
+	 * is read, its core.longpaths decides, `false` when unset.
+	 */
+	static const int before_config = 1;
 	static const int fallback = 0;
 
 	static int enabled = -1;
 
 	if (enabled < 0) {
 		/* avoid infinite recursion */
-		if (!the_repository)
-			return fallback;
+		if (!the_repository || !the_repository->config ||
+		    !the_repository->config->hash_initialized ||
+		    the_repository->config->loading)
+			return before_config;
 
-		if (the_repository->config &&
-		    the_repository->config->hash_initialized &&
-		    repo_config_get_bool(the_repository, "core.longpaths", &enabled) < 0)
+		if (repo_config_get_bool(the_repository, "core.longpaths", &enabled) < 0)
 			enabled = 0;
 	}
 
@@ -1185,7 +1195,8 @@ static int current_directory_len = 0;
 int mingw_chdir(const char *dirname)
 {
 	int result;
-	wchar_t wdirname[MAX_LONG_PATH];
+	wchar_t wdirname[MAX_LONG_PATH], *wpath;
+	size_t len;
 	if (xutftowcs_long_path(wdirname, dirname) < 0)
 		return -1;
 
@@ -1205,7 +1216,25 @@ int mingw_chdir(const char *dirname)
 		CloseHandle(hnd);
 	}
 
-	result = _wchdir(normalize_ntpath(wdirname));
+	/*
+	 * SetCurrentDirectoryW(), behind _wchdir(), takes at most MAX_PATH - 2
+	 * characters before the trailing backslash it appends, "\\?\" or not,
+	 * and _wchdir() reports a longer path as ENOENT. Say ENAMETOOLONG
+	 * instead. Only absolute paths are caught here: a relative path is
+	 * left relative above when the current directory, a separator and the
+	 * path come to at most MAX_PATH - 1 characters, so one of exactly
+	 * MAX_PATH - 1 still gets _wchdir()'s ENOENT.
+	 */
+	wpath = normalize_ntpath(wdirname);
+	len = wcslen(wpath);
+	while (len > 3 && wpath[len - 1] == L'/')
+		len--;
+	if (len > MAX_PATH - 2) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+
+	result = _wchdir(wpath);
 	current_directory_len = GetCurrentDirectoryW(0, NULL);
 	return result;
 }
@@ -3982,8 +4011,14 @@ int is_path_owned_by_current_sid(const char *path, struct strbuf *report)
 	if (!wcsicmp(wpath, home))
 		return 1;
 
-	/* Do not leak NTLM hashes, UNC paths etc. are generally problematic */
-	if (wpath[0] == L'\\' && !is_valid_windows_path_element(wpath[1])) {
+	/*
+	 * Do not leak NTLM hashes, UNC paths etc. are generally problematic.
+	 * xutftowcs_long_path() spells a long local path "\\?\X:\...": that
+	 * is a drive, not a UNC path ("\\?\UNC\..." still is one).
+	 */
+	if (wpath[0] == L'\\' && !is_valid_windows_path_element(wpath[1]) &&
+	    !(!wcsncmp(wpath, L"\\\\?\\", 4) && iswalpha(wpath[4]) &&
+	      wpath[5] == L':')) {
 		if (report)
 			strbuf_addf(report,
 				    "'%s' may refer to a non-local directory",

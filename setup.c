@@ -1193,8 +1193,15 @@ static void repo_discover_explicit_gitdir(struct repo_discovery *discovery,
 	char *gitfile;
 	int offset;
 
-	if (PATH_MAX - 40 < strlen(gitdirenv))
-		die(_("'$%s' too big"), GIT_DIR_ENVIRONMENT);
+	/*
+	 * No length check here. "'$GIT_DIR' too big" (PATH_MAX - 40) guarded a
+	 * fixed char[PATH_MAX] buffer in is_git_directory() that appended
+	 * "/objects" etc. to the path (ad1a382fbb, 2006). Every path built from
+	 * the git directory is a strbuf now, so the check protected nothing and
+	 * only refused git directories over 220 bytes on Windows, where the
+	 * file APIs handle them (core.longpaths). Reintroduce a limit only
+	 * together with a fixed-size buffer that holds the git directory path.
+	 */
 
 	gitfile = (char*)read_gitfile(gitdirenv);
 	if (gitfile) {
@@ -1232,8 +1239,16 @@ static void repo_discover_explicit_gitdir(struct repo_discovery *discovery,
 			repo_discovery_set_worktree(discovery, discovery->format.work_tree);
 		} else {
 			char *core_worktree;
-			if (chdir(gitdirenv))
+			if (chdir(gitdirenv)) {
+				/*
+				 * Windows cannot make a directory longer
+				 * than MAX_PATH - 2 current (mingw_chdir()).
+				 */
+				if (errno == ENAMETOOLONG)
+					die(_("git directory path is too long: '%s'"),
+					    gitdirenv);
 				die_errno(_("cannot chdir to '%s'"), gitdirenv);
+			}
 			if (chdir(discovery->format.work_tree))
 				die_errno(_("cannot chdir to '%s'"), discovery->format.work_tree);
 			core_worktree = xgetcwd();

@@ -113,6 +113,39 @@ test_expect_success 'relative path: fatal error' '
 	)
 '
 
+# Windows: the policy path goes through the same validation as any open(),
+# also when it is opened with long path support. A trailing dot would
+# otherwise name policy-dot.json after Win32 path normalization.
+test_expect_success MINGW 'path with a trailing dot: fatal error' '
+	git init trailing-dot &&
+	write_valid_policy policy-dot.json &&
+	(
+		cd trailing-dot &&
+		test_must_fail env \
+			TEXTIL_GIT_EXT_POLICY_PATH="$(cd .. && pwd)/policy-dot.json." \
+			TEXTIL_GIT_EXT_POLICY_VERSION=v1 \
+			git status 2>err &&
+		test_grep "unable to read policy file.*/policy-dot.json.'\'': No such file or directory" err
+	)
+'
+
+# Windows: like any path given to Git, the policy path is a plain one
+# ("X:\..."); Git handles long paths itself. A "\\?\" (verbatim) path is
+# refused like other invalid paths, before the file is opened.
+test_expect_success MINGW 'verbatim path: fatal error' '
+	git init verbatim &&
+	write_valid_policy policy-verbatim.json &&
+	policy="\\\\?\\$(pwd -W | tr / \\\\)\\policy-verbatim.json" &&
+	(
+		cd verbatim &&
+		test_must_fail env \
+			TEXTIL_GIT_EXT_POLICY_PATH="$policy" \
+			TEXTIL_GIT_EXT_POLICY_VERSION=v1 \
+			git status 2>err &&
+		test_grep -F "unable to read policy file '\''$policy'\'': No such file or directory" err
+	)
+'
+
 # === Phase1-4 strict parse tests ===
 
 test_expect_success 'valid policy: git operates normally' '
