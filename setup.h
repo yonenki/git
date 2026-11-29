@@ -38,12 +38,6 @@ int is_nonbare_repository_dir(struct strbuf *path);
 #define READ_GITFILE_ERR_TOO_LARGE 8
 #define READ_GITFILE_ERR_MISSING 9
 #define READ_GITFILE_ERR_IS_A_DIR 10
-/*
- * Like READ_GITFILE_ERR_NOT_A_REPO, but checking the git directory failed
- * because a path in it was too long to open; callers that handle
- * NOT_A_REPO handle this code the same way.
- */
-#define READ_GITFILE_ERR_PATH_TOO_LONG 11
 void read_gitfile_error_die(int error_code, const char *path);
 const char *read_gitfile_gently(const char *path, int *return_error_code);
 int read_gitfile_raw(struct strbuf *contents, const char *path);

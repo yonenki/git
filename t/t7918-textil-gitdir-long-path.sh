@@ -4,10 +4,12 @@ test_description='textil: git directories longer than PATH_MAX - 40 on Windows
 
 A submodule git directory (.git/modules/<a>/modules/<b>) is reached through
 its gitfile, which Git resolves to an absolute path, or through an absolute
-$GIT_DIR. Git must work with such git directories up to the length the setup
-can open before core.longpaths is read (251 UTF-16 units), including the
-builtin fsmonitor whose pipe name is derived from the git directory. Lengths
-are those of the Windows path; the old limit counted UTF-8 bytes.'
+$GIT_DIR. Git must work with such git directories up to the length Windows
+can make the current directory (258 UTF-16 units; the setup changes into the
+git directory to resolve a relative core.worktree), including the builtin
+fsmonitor whose pipe name is derived from the git directory, and say that
+the path is too long beyond. Lengths are those of the Windows path; the old
+limit counted UTF-8 bytes.'
 
 TEST_NO_CREATE_REPO=1
 . ./test-lib.sh
@@ -73,7 +75,9 @@ test_expect_success 'setup' '
 	git -C seed push -q ../upstream.git HEAD:refs/heads/next
 '
 
-for len in 221 251
+# Nothing but the requested output is printed (no warnings about files of
+# the git directory that could not be read).
+for len in 221 251 258
 do
 	test_expect_success "$len-character git directory: discovery through the gitfile" '
 		gitdir=$(long_gitdir $len) &&
@@ -81,14 +85,15 @@ do
 		git -C seed rev-parse HEAD~1 HEAD >expect &&
 		(
 			cd w$len &&
-			git status --short >../status &&
-			git rev-parse HEAD >../actual &&
-			git config --add submodule.active . &&
-			git config --get submodule.active &&
-			git fetch -q origin next &&
-			git rev-parse FETCH_HEAD >>../actual
+			git status --short >../status 2>../err &&
+			git rev-parse HEAD >../actual 2>>../err &&
+			git config --add submodule.active . 2>>../err &&
+			git config --get submodule.active >/dev/null 2>>../err &&
+			git fetch -q origin next 2>>../err &&
+			git rev-parse FETCH_HEAD >>../actual 2>>../err
 		) &&
 		test_must_be_empty status &&
+		test_must_be_empty err &&
 		test_cmp expect actual
 	'
 
@@ -99,14 +104,15 @@ do
 			cd w$len &&
 			GIT_DIR="$TRASH_W/$gitdir" &&
 			export GIT_DIR &&
-			git status --short >../status &&
-			git rev-parse HEAD >../actual &&
-			git config core.abbrev 12 &&
+			git status --short >../status 2>../err &&
+			git rev-parse HEAD >../actual 2>>../err &&
+			git config core.abbrev 12 2>>../err &&
 			test "$(git config core.abbrev)" = 12 &&
-			git fetch -q origin main &&
-			git rev-parse FETCH_HEAD >>../actual
+			git fetch -q origin main 2>>../err &&
+			git rev-parse FETCH_HEAD >>../actual 2>>../err
 		) &&
 		test_must_be_empty status &&
+		test_must_be_empty err &&
 		test_cmp expect actual
 	'
 done
@@ -119,11 +125,12 @@ test_expect_success 'git directory over 220 UTF-8 bytes but not 220 characters' 
 	git -C seed rev-parse HEAD >expect &&
 	(
 		cd wjp &&
-		git status --short >../status &&
-		git fetch -q origin next &&
-		GIT_DIR="$TRASH_W/$gitdir" git rev-parse FETCH_HEAD >../actual
+		git status --short >../status 2>../err &&
+		git fetch -q origin next 2>>../err &&
+		GIT_DIR="$TRASH_W/$gitdir" git rev-parse FETCH_HEAD >../actual 2>>../err
 	) &&
 	test_must_be_empty status &&
+	test_must_be_empty err &&
 	test_cmp expect actual
 '
 
@@ -147,20 +154,21 @@ make_nested_sources () {
 }
 
 # What Textil does in the grandchild after the clone (#9367): select every
-# submodule added later, then fetch.
-for len in 221 251
+# submodule added later, then fetch. Nothing is printed on the way.
+for len in 221 251 258
 do
 	test_expect_success "recursive clone: $len-character grandchild git directory" '
 		make_nested_sources $len &&
-		git clone -q --recurse-submodules p$len-src r$len &&
+		git clone -q --recurse-submodules p$len-src r$len 2>err &&
 		(
 			cd r$len/c/"$grand" &&
-			git config --add submodule.active . &&
-			git fetch -q &&
+			git config --add submodule.active . 2>>../../../err &&
+			git fetch -q 2>>../../../err &&
 			git rev-parse HEAD >actual &&
 			git -C ../../../g$len-src rev-parse HEAD >expect &&
 			test_cmp expect actual
-		)
+		) &&
+		test_must_be_empty err
 	'
 done
 
@@ -215,7 +223,7 @@ test_expect_success FSMONITOR_DAEMON '228-character git directory: fsmonitor pip
 	git -C w228 fsmonitor--daemon stop
 '
 
-for len in 229 251
+for len in 229 258
 do
 	test_expect_success FSMONITOR_DAEMON "$len-character git directory: fsmonitor" '
 		gitdir=$(long_gitdir $len f$len) &&
@@ -233,61 +241,64 @@ do
 	'
 done
 
-# From 252 characters on, "<gitdir>/objects" exceeds MAX_PATH while the
-# setup runs, before core.longpaths is read. Git says the path is too long.
-for len in 252 300
+# From 259 characters on, Windows cannot make the git directory the current
+# directory, which the setup does to resolve the relative core.worktree of a
+# submodule. Git says the path is too long.
+for len in 259 270
 do
 	test_expect_success "$len-character git directory: path too long" '
 		gitdir=$(long_gitdir $len) &&
 		make_long_repo $len "$gitdir" $len &&
+		echo "fatal: git directory path is too long: '\''$TRASH_W/$gitdir'\''" >expect &&
 		test_must_fail git -C w$len status 2>err &&
-		test_grep -Fx "fatal: gitfile points to a git directory whose path is too long: $TRASH_W/w$len/.git" err &&
+		test_cmp expect err &&
 		test_must_fail env GIT_DIR="$TRASH_W/$gitdir" git -C w$len status 2>err &&
-		test_grep -Fx "fatal: git directory path is too long: '\''$TRASH_W/$gitdir'\''" err
+		test_cmp expect err
 	'
 done
 
-test_expect_success 'recursive clone: 252-character grandchild git directory' '
-	make_nested_sources 252 &&
-	test_must_fail git clone -q --recurse-submodules p252-src r252 2>err &&
-	test_grep -Fx "fatal: gitfile points to a git directory whose path is too long: .git" err
+# Textil clones a nested submodule over file:// with
+# "submodule--helper update" in the child; the fetch of the clone fails in
+# the new 259-character git directory with the same message.
+test_expect_success 'submodule--helper update: 259-character git directory' '
+	make_nested_sources 259 259p "file:///$TRASH_W/g259p-src" &&
+	git clone -q p259p-src r259p &&
+	git -C r259p submodule update -q --init &&
+	git -C r259p/c submodule init -q &&
+	test_must_fail git -C r259p/c -c submodule.recurse=false --literal-pathspecs \
+		submodule--helper update -- "$grand" 2>err &&
+	test_grep -Fx "fatal: git directory path is too long: '\''$TRASH_W/r259p/.git/modules/c/modules/$grand'\''" err
 '
 
-# Only the git directory, not $GIT_OBJECT_DIRECTORY (e.g. the quarantine
-# directory receive-pack hands to its children), is named as too long.
-test_expect_success 'a long $GIT_OBJECT_DIRECTORY is not a long git directory' '
-	objdir="$TRASH_W/$(repeat o 150)/$(repeat o 150)" &&
-	test_must_fail env GIT_DIR=seed/.git GIT_OBJECT_DIRECTORY="$objdir" \
-		git rev-parse HEAD 2>err &&
-	test_grep -Fx "fatal: not a git repository: '\''seed/.git'\''" err
-'
-
-# A linked worktree whose .git still names the old place of a moved git
-# directory, by a path too long to open, is repaired like any other stale
-# link (core.longpaths=false: with it, the old path is merely missing).
-test_expect_success 'worktree repair: .git names a moved git directory by a too long path' '
-	git init -q mainwt &&
-	test_commit -C mainwt one &&
-	git -C mainwt worktree add -q ../linked &&
-	old="$TRASH_W/$(repeat o $((240 - ${#TRASH_W})))/mainwt/.git/worktrees/linked" &&
-	test $(printf "%s" "$old" | wc -c) = 270 &&
-	echo "gitdir: $old" >linked/.git &&
-	git -C mainwt -c core.longpaths=false worktree repair ../linked &&
-	test_grep "/mainwt/.git/worktrees/linked\$" linked/.git &&
-	test_grep ! -F "$old" linked/.git &&
-	git -C linked rev-parse HEAD
-'
+# The setup reads objects/info/alternates before the configuration; the
+# objects it names are found in long git directories too.
+for len in 236 258
+do
+	test_expect_success "$len-character git directory: alternates" '
+		gitdir=$(long_gitdir $len a$len) &&
+		make_long_repo a$len "$gitdir" $len &&
+		git init -q --bare alt$len.git &&
+		git -C seed commit -q --allow-empty -m "only in alt$len" &&
+		git -C seed push -q ../alt$len.git HEAD:refs/heads/alt &&
+		printf "%s/alt%s.git/objects\n" "$TRASH_W" $len \
+			>"$gitdir/objects/info/alternates" &&
+		git -C seed rev-parse HEAD >expect &&
+		git -C wa$len cat-file -e $(cat expect) 2>err &&
+		test_must_be_empty err &&
+		git -C seed reset -q --hard HEAD~1
+	'
+done
 
 # Textil keeps the textil-ext policy under the git directory and Git reads it
-# at startup, before core.longpaths is known; content that is converted from
+# at startup, before the configuration; content that is converted from
 # memory (here hash-object --stdin) is handed to the controller as a
-# <gitdir>/textil-tmp-XXXXXX path. For a 251-character git directory this
-# checks that the 289-character policy is read and that Git creates the
-# 270-character temp file and sends its path. The test controller answers
+# <gitdir>/textil-tmp-XXXXXX path. For a 258-character git directory this
+# checks that the 296-character policy is read and that Git creates the
+# 277-character temp file and sends its path. The test controller answers
 # without opening that file, so reading it back is not checked here.
-test_expect_success '251-character git directory: textil-ext policy and checkin temp file' '
-	gitdir=$(long_gitdir 251 x251) &&
-	make_long_repo x251 "$gitdir" 251 &&
+test_expect_success '258-character git directory: textil-ext policy and checkin temp file' '
+	gitdir=$(long_gitdir 258 x258) &&
+	make_long_repo x258 "$gitdir" 258 &&
 	policy="$TRASH_W/$gitdir/textil/runtime/git-ext/policy.v1.json" &&
 	mkdir -p "$gitdir/textil/runtime/git-ext" &&
 	cat >"$gitdir/textil/runtime/git-ext/policy.v1.json" <<-\EOF &&
@@ -309,53 +320,33 @@ test_expect_success '251-character git directory: textil-ext policy and checkin 
 	  ]
 	}
 	EOF
-	ipc="$TRASH_DIRECTORY/textil-ext-x251" &&
+	ipc="$TRASH_DIRECTORY/textil-ext-x258" &&
 	test_atexit "test-tool textil-ext-executor-server stop-daemon --name=\"$ipc\" 2>/dev/null || :" &&
 	test-tool textil-ext-executor-server start-daemon \
 		--name="$ipc" --reply-mode=checkin-convert-checkin &&
-	echo "*.bin filter=lfs diff=lfs merge=lfs -text" >wx251/.gitattributes &&
-	echo binary >wx251/a.bin &&
+	echo "*.bin filter=lfs diff=lfs merge=lfs -text" >wx258/.gitattributes &&
+	echo binary >wx258/a.bin &&
 	(
-		cd wx251 &&
+		cd wx258 &&
 		TEXTIL_GIT_EXT_POLICY_PATH="$policy" &&
 		TEXTIL_GIT_EXT_POLICY_VERSION=v1 &&
 		TEXTIL_GIT_EXT_ENDPOINT="$ipc" &&
 		export TEXTIL_GIT_EXT_POLICY_PATH TEXTIL_GIT_EXT_POLICY_VERSION \
 			TEXTIL_GIT_EXT_ENDPOINT &&
-		git status --porcelain >../status &&
-		git add .gitattributes a.bin &&
+		git status --porcelain >../status 2>../err &&
+		git add .gitattributes a.bin 2>>../err &&
 		git show :a.bin >../staged &&
-		git commit -qm lfs &&
-		GIT_TRACE_PACKET="$TRASH_W/packets-x251" \
-			git hash-object --path=a.bin --stdin <a.bin >../hashed &&
+		git commit -qm lfs 2>>../err &&
+		GIT_TRACE_PACKET="$TRASH_W/packets-x258" \
+			git hash-object --path=a.bin --stdin <a.bin >../hashed 2>>../err &&
 		git rev-parse :a.bin >../expect-hash
 	) &&
+	test_must_be_empty err &&
 	test_grep "^?? a.bin\$" status &&
 	test_grep "version https://git-lfs.github.com/spec/v1" staged &&
 	test_cmp expect-hash hashed &&
-	test_grep -F "> input_path=$TRASH_W/$gitdir/textil-tmp-" packets-x251 &&
+	test_grep -F "> input_path=$TRASH_W/$gitdir/textil-tmp-" packets-x258 &&
 	test-tool textil-ext-executor-server stop-daemon --name="$ipc"
-'
-
-# Textil clones a nested submodule over file:// with
-# "submodule--helper update" in the child. The clone runs index-pack with the
-# new 252-character git directory as $GIT_DIR, which can only run outside a
-# repository and then fails for an unrelated reason; Git warns why first.
-test_expect_success 'submodule--helper update: 252-character git directory is named' '
-	make_nested_sources 252 252p "file:///$TRASH_W/g252p-src" &&
-	git clone -q p252p-src r252p &&
-	git -C r252p submodule update -q --init &&
-	git -C r252p/c submodule init -q &&
-	test_must_fail git -C r252p/c -c submodule.recurse=false --literal-pathspecs \
-		submodule--helper update -- "$grand" 2>err &&
-	test_grep -Fx "warning: git directory path is too long: '\''$TRASH_W/r252p/.git/modules/c/modules/$grand'\''" err
-'
-
-test_expect_success 'no warning outside a repository without a long git directory' '
-	git ls-remote upstream.git >/dev/null 2>err &&
-	test_must_be_empty err &&
-	env GIT_DIR=missing git ls-remote upstream.git >/dev/null 2>err &&
-	test_grep ! "too long" err
 '
 
 test_done

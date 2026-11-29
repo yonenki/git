@@ -284,19 +284,29 @@ int core_fscache;
 
 int are_long_paths_enabled(void)
 {
-	/* default to `false` during initialization */
+	/*
+	 * Until the configuration is read (startup, repository setup, and the
+	 * reading of the configuration files itself, where the command line
+	 * comes last), paths of MAX_PATH characters or more are opened with
+	 * "\\?\": this Git is run by Textil, always with core.longpaths=true,
+	 * and those steps open files in git directories longer than MAX_PATH
+	 * minus their name (HEAD, objects, refs, commondir, config,
+	 * alternates). Shorter paths are not affected. Once the configuration
+	 * is read, its core.longpaths decides, `false` when unset.
+	 */
+	static const int before_config = 1;
 	static const int fallback = 0;
 
 	static int enabled = -1;
 
 	if (enabled < 0) {
 		/* avoid infinite recursion */
-		if (!the_repository)
-			return fallback;
+		if (!the_repository || !the_repository->config ||
+		    !the_repository->config->hash_initialized ||
+		    the_repository->config->loading)
+			return before_config;
 
-		if (the_repository->config &&
-		    the_repository->config->hash_initialized &&
-		    repo_config_get_bool(the_repository, "core.longpaths", &enabled) < 0)
+		if (repo_config_get_bool(the_repository, "core.longpaths", &enabled) < 0)
 			enabled = 0;
 	}
 
@@ -916,17 +926,22 @@ static int is_local_named_pipe_path(const char *filename)
 		filename[9]);
 }
 
-static int mingw_open_ex(const char *filename, int oflags,
-			 int expand_long_paths, unsigned mode)
+int mingw_open (const char *filename, int oflags, ...)
 {
 	static int append_atomically = -1;
 	typedef int (*open_fn_t)(wchar_t const *wfilename, int oflags, ...);
+	va_list args;
+	unsigned mode;
 	int fd, create = (oflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
 	wchar_t wfilename[MAX_LONG_PATH];
 	open_fn_t open_fn;
 	WIN32_FILE_ATTRIBUTE_DATA fdata;
 
 	DECLARE_PROC_ADDR(ntdll.dll, NTSTATUS, NTAPI, RtlGetLastNtStatus, void);
+
+	va_start(args, oflags);
+	mode = va_arg(args, int);
+	va_end(args);
 
 	if (!is_valid_win32_path(filename, !create)) {
 		errno = create ? EINVAL : ENOENT;
@@ -951,8 +966,7 @@ static int mingw_open_ex(const char *filename, int oflags,
 
 	if (filename && !strcmp(filename, "/dev/null"))
 		wcscpy(wfilename, L"nul");
-	else if (xutftowcs_path_ex(wfilename, filename, MAX_LONG_PATH, -1,
-				   MAX_PATH, expand_long_paths) < 0)
+	else if (xutftowcs_long_path(wfilename, filename) < 0)
 		return -1;
 
 	/*
@@ -1011,23 +1025,6 @@ static int mingw_open_ex(const char *filename, int oflags,
 			warning("could not mark '%s' as hidden.", filename);
 	}
 	return fd;
-}
-
-int mingw_open (const char *filename, int oflags, ...)
-{
-	va_list args;
-	unsigned mode;
-
-	va_start(args, oflags);
-	mode = va_arg(args, int);
-	va_end(args);
-
-	return mingw_open_ex(filename, oflags, are_long_paths_enabled(), mode);
-}
-
-int mingw_open_long_path(const char *filename, int oflags)
-{
-	return mingw_open_ex(filename, oflags, 1, 0);
 }
 
 static BOOL WINAPI ctrl_ignore(DWORD type UNUSED)
@@ -1198,7 +1195,8 @@ static int current_directory_len = 0;
 int mingw_chdir(const char *dirname)
 {
 	int result;
-	wchar_t wdirname[MAX_LONG_PATH];
+	wchar_t wdirname[MAX_LONG_PATH], *wpath;
+	size_t len;
 	if (xutftowcs_long_path(wdirname, dirname) < 0)
 		return -1;
 
@@ -1218,7 +1216,23 @@ int mingw_chdir(const char *dirname)
 		CloseHandle(hnd);
 	}
 
-	result = _wchdir(normalize_ntpath(wdirname));
+	/*
+	 * SetCurrentDirectoryW(), behind _wchdir(), takes at most MAX_PATH - 2
+	 * characters before the trailing backslash it appends, "\\?\" or not,
+	 * and _wchdir() reports a longer path as ENOENT. Say ENAMETOOLONG
+	 * instead. (A relative path is only left relative above when the
+	 * current directory plus the path fit MAX_PATH.)
+	 */
+	wpath = normalize_ntpath(wdirname);
+	len = wcslen(wpath);
+	while (len > 3 && wpath[len - 1] == L'/')
+		len--;
+	if (len > MAX_PATH - 2) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+
+	result = _wchdir(wpath);
 	current_directory_len = GetCurrentDirectoryW(0, NULL);
 	return result;
 }
@@ -3995,8 +4009,14 @@ int is_path_owned_by_current_sid(const char *path, struct strbuf *report)
 	if (!wcsicmp(wpath, home))
 		return 1;
 
-	/* Do not leak NTLM hashes, UNC paths etc. are generally problematic */
-	if (wpath[0] == L'\\' && !is_valid_windows_path_element(wpath[1])) {
+	/*
+	 * Do not leak NTLM hashes, UNC paths etc. are generally problematic.
+	 * xutftowcs_long_path() spells a long local path "\\?\X:\...": that
+	 * is a drive, not a UNC path ("\\?\UNC\..." still is one).
+	 */
+	if (wpath[0] == L'\\' && !is_valid_windows_path_element(wpath[1]) &&
+	    !(!wcsncmp(wpath, L"\\\\?\\", 4) && iswalpha(wpath[4]) &&
+	      wpath[5] == L':')) {
 		if (report)
 			strbuf_addf(report,
 				    "'%s' may refer to a non-local directory",

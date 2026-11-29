@@ -865,8 +865,7 @@ void repair_worktree_at_path(struct repository *repo,
 			err == READ_GITFILE_ERR_IS_A_DIR) {
 		fn(1, dotgit.buf, _("unable to locate repository; .git is not a file"), cb_data);
 		goto done;
-	} else if (err == READ_GITFILE_ERR_NOT_A_REPO ||
-		   err == READ_GITFILE_ERR_PATH_TOO_LONG) {
+	} else if (err == READ_GITFILE_ERR_NOT_A_REPO) {
 		if (inferred_backlink.len) {
 			/*
 			 * Worktree's .git file does not point at a repository

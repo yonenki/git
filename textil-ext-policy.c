@@ -49,37 +49,6 @@ static int b64_value(unsigned char ch)
 	return -1;
 }
 
-/*
- * Read the policy file named by TEXTIL_GIT_EXT_POLICY_PATH.
- *
- * The policy is read at startup, before any configuration, so on Windows
- * open() does not know core.longpaths yet and refuses paths of MAX_PATH
- * characters or more. Textil keeps the policy under the git directory
- * (<gitdir>/textil/runtime/git-ext/policy.v1.json, 38 characters more) and
- * runs Git with core.longpaths=true, so the file is opened with long path
- * support ("\\?\") whatever the configuration says. Otherwise it is open():
- * the same path validation, and sharing that lets Textil rename a new policy
- * over the file while it is read.
- */
-static int read_policy_file(struct strbuf *sb, const char *path)
-{
-#ifdef GIT_WINDOWS_NATIVE
-	int fd, saved_errno;
-	ssize_t len;
-
-	fd = mingw_open_long_path(path, O_RDONLY);
-	if (fd < 0)
-		return -1;
-	len = strbuf_read(sb, fd, 0);
-	saved_errno = errno;
-	close(fd);
-	errno = saved_errno;
-	return len < 0 ? -1 : 0;
-#else
-	return strbuf_read_file(sb, path, 0) < 0 ? -1 : 0;
-#endif
-}
-
 static void decode_policy_base64(const char *encoded, struct strbuf *out)
 {
 	size_t len = strlen(encoded);
@@ -605,7 +574,7 @@ void textil_ext_policy_init(void)
 			    ENV_POLICY_PATH, env_path);
 
 		/* Read the file */
-		if (read_policy_file(&json_buf, env_path) < 0)
+		if (strbuf_read_file(&json_buf, env_path, 0) < 0)
 			die_errno(_("textil-ext: unable to read policy file '%s'"),
 				  env_path);
 		loaded_from = env_path;

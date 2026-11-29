@@ -2311,6 +2311,7 @@ static void repo_read_config(struct repository *repo)
 		git_configset_clear(repo->config);
 
 	git_configset_init(repo->config);
+	repo->config->loading = 1;
 	if (config_with_options(repo_config_callback, &config, NULL, repo,
 				&opts) < 0)
 		/*
@@ -2325,6 +2326,7 @@ static void repo_read_config(struct repository *repo)
 		 * immediately.
 		 */
 		die(_("unknown error occurred while reading the configuration files"));
+	repo->config->loading = 0;
 	check_deprecated_config(&config);
 	repo_config_release(&config);
 }

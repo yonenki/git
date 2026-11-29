@@ -496,6 +496,11 @@ struct configset_list {
 struct config_set {
 	struct hashmap config_hash;
 	int hash_initialized;
+	/*
+	 * Set while repo_read_config() fills this set: values from files read
+	 * later (the command line comes last) are not in it yet.
+	 */
+	int loading;
 	struct configset_list list;
 };
 
