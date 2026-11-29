@@ -241,6 +241,21 @@ do
 	'
 done
 
+# Long paths are only the default until the configuration is read; after
+# that, core.longpaths=false is obeyed. The setup still finds the
+# 258-character git directory, but reading its files then fails.
+test_expect_success '258-character git directory: core.longpaths=false is obeyed after the setup' '
+	gitdir=$(long_gitdir 258) &&
+	no_long_paths="'\''core.longpaths'\''='\''false'\''" &&
+	env GIT_CONFIG_PARAMETERS="$no_long_paths" \
+		git -C w258 rev-parse --absolute-git-dir >actual 2>/dev/null &&
+	echo "$TRASH_W/$gitdir" >expect &&
+	test_cmp expect actual &&
+	test_must_fail env GIT_CONFIG_PARAMETERS="$no_long_paths" \
+		git -C w258 status 2>err &&
+	test_grep "Filename too long" err
+'
+
 # From 259 characters on, Windows cannot make the git directory the current
 # directory, which the setup does to resolve the relative core.worktree of a
 # submodule. Git says the path is too long.
@@ -309,8 +324,8 @@ test_expect_success '258-character git directory: textil-ext policy and checkin 
 	      "id": "lfs-takeover",
 	      "phases": ["checkin_convert"],
 	      "selector": {
-	        "attr_filter_equals": "lfs",
-	        "regular_file_only": true
+		"attr_filter_equals": "lfs",
+		"regular_file_only": true
 	      },
 	      "action": "takeover",
 	      "strict": true,

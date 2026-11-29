@@ -1220,8 +1220,10 @@ int mingw_chdir(const char *dirname)
 	 * SetCurrentDirectoryW(), behind _wchdir(), takes at most MAX_PATH - 2
 	 * characters before the trailing backslash it appends, "\\?\" or not,
 	 * and _wchdir() reports a longer path as ENOENT. Say ENAMETOOLONG
-	 * instead. (A relative path is only left relative above when the
-	 * current directory plus the path fit MAX_PATH.)
+	 * instead. Only absolute paths are caught here: a relative path is
+	 * left relative above when the current directory, a separator and the
+	 * path come to at most MAX_PATH - 1 characters, so one of exactly
+	 * MAX_PATH - 1 still gets _wchdir()'s ENOENT.
 	 */
 	wpath = normalize_ntpath(wdirname);
 	len = wcslen(wpath);
