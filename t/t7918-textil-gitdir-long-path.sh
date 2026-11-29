@@ -127,21 +127,23 @@ test_expect_success 'git directory over 220 UTF-8 bytes but not 220 characters' 
 	test_cmp expect actual
 '
 
-# parent -> child -> grandchild sources for a clone r<len> whose grandchild
-# git directory r<len>/.git/modules/c/modules/<grand> has <len> characters.
+# parent -> child -> grandchild sources for a clone r<label> whose grandchild
+# git directory r<label>/.git/modules/c/modules/<grand> has <len> characters.
+# usage: make_nested_sources <len> [<label> [<grandchild url>]]
 make_nested_sources () {
-	grand=$(repeat z $(($1 - ${#TRASH_W} - ${#1} - 26))) &&
-	rm -rf p$1-src c$1-src g$1-src r$1 &&
-	git init -q g$1-src &&
-	test_commit -C g$1-src grand &&
-	git init -q c$1-src &&
-	git -C c$1-src submodule add -q ../g$1-src "$grand" &&
-	git -C c$1-src commit -qm grand &&
-	git init -q p$1-src &&
-	git -C p$1-src submodule add -q ../c$1-src c &&
-	git -C p$1-src commit -qm child &&
+	set -- "$1" "${2:-$1}" "${3:-../g${2:-$1}-src}" &&
+	grand=$(repeat z $(($1 - ${#TRASH_W} - ${#2} - 26))) &&
+	rm -rf p$2-src c$2-src g$2-src r$2 &&
+	git init -q g$2-src &&
+	test_commit -C g$2-src grand &&
+	git init -q c$2-src &&
+	git -C c$2-src submodule add -q "$3" "$grand" &&
+	git -C c$2-src commit -qm grand &&
+	git init -q p$2-src &&
+	git -C p$2-src submodule add -q ../c$2-src c &&
+	git -C p$2-src commit -qm child &&
 	test "$(printf "%s/r%s/.git/modules/c/modules/%s" \
-		"$TRASH_W" $1 "$grand" | wc -c)" = $1
+		"$TRASH_W" $2 "$grand" | wc -c)" = $1
 }
 
 # What Textil does in the grandchild after the clone (#9367): select every
@@ -274,6 +276,84 @@ test_expect_success 'worktree repair: .git names a moved git directory by a too 
 	test_grep "/mainwt/.git/worktrees/linked\$" linked/.git &&
 	test_grep ! -F "$old" linked/.git &&
 	git -C linked rev-parse HEAD
+'
+
+# Textil keeps the textil-ext policy under the git directory and Git reads it
+# at startup, before core.longpaths is known; content that is converted from
+# memory (here hash-object --stdin) is handed to the controller through
+# <gitdir>/textil-tmp-XXXXXX. Both work for a 251-character git directory
+# (289 and 270 characters).
+test_expect_success '251-character git directory: textil-ext policy and checkin temp file' '
+	gitdir=$(long_gitdir 251 x251) &&
+	make_long_repo x251 "$gitdir" 251 &&
+	policy="$TRASH_W/$gitdir/textil/runtime/git-ext/policy.v1.json" &&
+	mkdir -p "$gitdir/textil/runtime/git-ext" &&
+	cat >"$gitdir/textil/runtime/git-ext/policy.v1.json" <<-\EOF &&
+	{
+	  "version": "v1",
+	  "rules": [
+	    {
+	      "id": "lfs-takeover",
+	      "phases": ["checkin_convert"],
+	      "selector": {
+	        "attr_filter_equals": "lfs",
+	        "regular_file_only": true
+	      },
+	      "action": "takeover",
+	      "strict": true,
+	      "fallback": "deny",
+	      "required_capabilities": ["lfs-checkin-convert"]
+	    }
+	  ]
+	}
+	EOF
+	ipc="$TRASH_DIRECTORY/textil-ext-x251" &&
+	test_atexit "test-tool textil-ext-executor-server stop-daemon --name=\"$ipc\" 2>/dev/null || :" &&
+	test-tool textil-ext-executor-server start-daemon \
+		--name="$ipc" --reply-mode=checkin-convert-checkin &&
+	echo "*.bin filter=lfs diff=lfs merge=lfs -text" >wx251/.gitattributes &&
+	echo binary >wx251/a.bin &&
+	(
+		cd wx251 &&
+		TEXTIL_GIT_EXT_POLICY_PATH="$policy" &&
+		TEXTIL_GIT_EXT_POLICY_VERSION=v1 &&
+		TEXTIL_GIT_EXT_ENDPOINT="$ipc" &&
+		export TEXTIL_GIT_EXT_POLICY_PATH TEXTIL_GIT_EXT_POLICY_VERSION \
+			TEXTIL_GIT_EXT_ENDPOINT &&
+		git status --porcelain >../status &&
+		git add .gitattributes a.bin &&
+		git show :a.bin >../staged &&
+		git commit -qm lfs &&
+		GIT_TRACE_PACKET="$TRASH_W/packets-x251" \
+			git hash-object --path=a.bin --stdin <a.bin >../hashed &&
+		git rev-parse :a.bin >../expect-hash
+	) &&
+	test_grep "^?? a.bin\$" status &&
+	test_grep "version https://git-lfs.github.com/spec/v1" staged &&
+	test_cmp expect-hash hashed &&
+	test_grep -F "> input_path=$TRASH_W/$gitdir/textil-tmp-" packets-x251 &&
+	test-tool textil-ext-executor-server stop-daemon --name="$ipc"
+'
+
+# Textil clones a nested submodule over file:// with
+# "submodule--helper update" in the child. The clone runs index-pack with the
+# new 252-character git directory as $GIT_DIR, which can only run outside a
+# repository and then fails for an unrelated reason; Git warns why first.
+test_expect_success 'submodule--helper update: 252-character git directory is named' '
+	make_nested_sources 252 252p "file:///$TRASH_W/g252p-src" &&
+	git clone -q p252p-src r252p &&
+	git -C r252p submodule update -q --init &&
+	git -C r252p/c submodule init -q &&
+	test_must_fail git -C r252p/c -c submodule.recurse=false --literal-pathspecs \
+		submodule--helper update -- "$grand" 2>err &&
+	test_grep -Fx "warning: git directory path is too long: '\''$TRASH_W/r252p/.git/modules/c/modules/$grand'\''" err
+'
+
+test_expect_success 'no warning outside a repository without a long git directory' '
+	git ls-remote upstream.git >/dev/null 2>err &&
+	test_must_be_empty err &&
+	env GIT_DIR=missing git ls-remote upstream.git >/dev/null 2>err &&
+	test_grep ! "too long" err
 '
 
 test_done

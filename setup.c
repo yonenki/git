@@ -1243,6 +1243,14 @@ static void repo_discover_explicit_gitdir(struct repo_discovery *discovery,
 
 	if (!check_git_directory(gitdirenv, &path_too_long)) {
 		if (nongit_ok) {
+			/*
+			 * Still run outside a repository, but say why: a
+			 * command that needs one (index-pack --stdin under a
+			 * clone) fails later with an unrelated message.
+			 */
+			if (path_too_long)
+				warning(_("git directory path is too long: '%s'"),
+					gitdirenv);
 			*nongit_ok = 1;
 			goto out;
 		}
