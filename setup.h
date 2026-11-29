@@ -13,6 +13,10 @@ int get_common_dir(struct strbuf *sb, const char *gitdir);
  * Return true if the given path is a git directory; note that this _just_
  * looks at the directory itself. If you want to know whether "foo/.git"
  * is a repository, you must feed that path, not just "foo".
+ *
+ * When it returns false, errno is ENAMETOOLONG if a path inside the
+ * directory was too long to open (on Windows: longer than MAX_PATH before
+ * core.longpaths is read), and something else otherwise.
  */
 int is_git_directory(const char *path);
 
@@ -38,6 +42,7 @@ int is_nonbare_repository_dir(struct strbuf *path);
 #define READ_GITFILE_ERR_TOO_LARGE 8
 #define READ_GITFILE_ERR_MISSING 9
 #define READ_GITFILE_ERR_IS_A_DIR 10
+#define READ_GITFILE_ERR_PATH_TOO_LONG 11
 void read_gitfile_error_die(int error_code, const char *path);
 const char *read_gitfile_gently(const char *path, int *return_error_code);
 int read_gitfile_raw(struct strbuf *contents, const char *path);

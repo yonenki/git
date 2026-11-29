@@ -1,5 +1,7 @@
 #include "git-compat-util.h"
 #include "abspath.h"
+#include "hash.h"
+#include "hex.h"
 #include "gettext.h"
 #include "simple-ipc.h"
 #include "strbuf.h"
@@ -18,10 +20,25 @@
 #error SUPPORTS_SIMPLE_IPC not defined
 #endif
 
+/*
+ * The pipe name of a pathname is "\\.\pipe\" followed by its realpath, with
+ * the drive colon replaced by '_' and '/' by '\'. When that name does not fit
+ * in `alloc` wide characters (e.g. the fsmonitor socket of a git directory
+ * longer than 228 characters), the name is "\\.\pipe\git-ipc-" followed by
+ * the SHA-256 of that converted realpath instead. Names that fit are unchanged,
+ * and a server and its clients derive the same name from the same path, since
+ * both names depend only on the realpath.
+ */
 static int initialize_pipe_name(const char *path, wchar_t *wpath, size_t alloc)
 {
 	int off = 0;
+	int ret = -1;
+	char *p;
 	struct strbuf realpath = STRBUF_INIT;
+	struct git_hash_ctx ctx;
+	unsigned char hash[GIT_MAX_RAWSZ];
+	char hex[GIT_MAX_HEXSZ + 1];
+	const struct git_hash_algo *algo = &hash_algos[GIT_HASH_SHA256];
 	const char *canonical_prefix_backslash = "\\\\.\\pipe\\";
 	const char *canonical_prefix_slash = "//./pipe/";
 
@@ -40,24 +57,34 @@ static int initialize_pipe_name(const char *path, wchar_t *wpath, size_t alloc)
 	}
 
 	if (!strbuf_realpath(&realpath, path, 0))
-		return -1;
-
-	off = swprintf(wpath, alloc, L"\\\\.\\pipe\\");
-	if (xutftowcs(wpath + off, realpath.buf, alloc - off) < 0)
-		return -1;
+		goto out;
 
 	/* Handle drive prefix */
-	if (wpath[off] && wpath[off + 1] == L':') {
-		wpath[off + 1] = L'_';
-		off += 2;
+	p = realpath.buf;
+	if (p[0] && p[1] == ':') {
+		p[1] = '_';
+		p += 2;
 	}
 
-	for (; wpath[off]; off++)
-		if (wpath[off] == L'/')
-			wpath[off] = L'\\';
+	for (; *p; p++)
+		if (*p == '/')
+			*p = '\\';
 
+	/* xutftowcs() fails only when the name does not fit */
+	off = swprintf(wpath, alloc, L"\\\\.\\pipe\\");
+	if (xutftowcs(wpath + off, realpath.buf, alloc - off) < 0) {
+		git_hash_init(&ctx, algo);
+		git_hash_update(&ctx, realpath.buf, realpath.len);
+		git_hash_final(hash, &ctx);
+		off += swprintf(wpath + off, alloc - off, L"git-ipc-");
+		xutftowcs(wpath + off, hash_to_hex_algop_r(hex, hash, algo),
+			  alloc - off);
+	}
+	ret = 0;
+
+out:
 	strbuf_release(&realpath);
-	return 0;
+	return ret;
 }
 
 static enum ipc_active_state get_active_state(wchar_t *pipe_path)

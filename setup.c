@@ -416,6 +416,9 @@ int is_git_directory(const char *suspect)
 	int ret = 0;
 	size_t len;
 
+	/* a stale ENAMETOOLONG must not survive into a "no" (see setup.h) */
+	errno = 0;
+
 	/* Check worktree-related signatures */
 	strbuf_addstr(&path, suspect);
 	strbuf_complete(&path, '/');
@@ -946,6 +949,9 @@ void read_gitfile_error_die(int error_code, const char *path)
 	case READ_GITFILE_ERR_NOT_A_REPO:
 		die(_("gitfile does not point to a valid repository: %s"),
 		    path);
+	case READ_GITFILE_ERR_PATH_TOO_LONG:
+		die(_("gitfile points to a git directory whose path is too long: %s"),
+		    path);
 	default:
 		BUG("unknown error code");
 	}
@@ -1017,7 +1023,8 @@ const char *read_gitfile_gently(const char *path, int *return_error_code)
 	}
 #endif
 	if (!is_git_directory(contents.buf)) {
-		error_code = READ_GITFILE_ERR_NOT_A_REPO;
+		error_code = errno == ENAMETOOLONG ?
+			READ_GITFILE_ERR_PATH_TOO_LONG : READ_GITFILE_ERR_NOT_A_REPO;
 		goto cleanup_return;
 	}
 
@@ -1193,8 +1200,15 @@ static void repo_discover_explicit_gitdir(struct repo_discovery *discovery,
 	char *gitfile;
 	int offset;
 
-	if (PATH_MAX - 40 < strlen(gitdirenv))
-		die(_("'$%s' too big"), GIT_DIR_ENVIRONMENT);
+	/*
+	 * No length check here. "'$GIT_DIR' too big" (PATH_MAX - 40) guarded a
+	 * fixed char[PATH_MAX] buffer in is_git_directory() that appended
+	 * "/objects" etc. to the path (ad1a382fbb, 2006). Every path built from
+	 * the git directory is a strbuf now, so the check protected nothing and
+	 * only refused git directories over 220 bytes on Windows, where the
+	 * file APIs handle them (core.longpaths). Reintroduce a limit only
+	 * together with a fixed-size buffer that holds the git directory path.
+	 */
 
 	gitfile = (char*)read_gitfile(gitdirenv);
 	if (gitfile) {
@@ -1207,6 +1221,8 @@ static void repo_discover_explicit_gitdir(struct repo_discovery *discovery,
 			*nongit_ok = 1;
 			goto out;
 		}
+		if (errno == ENAMETOOLONG)
+			die(_("git directory path is too long: '%s'"), gitdirenv);
 		die(_("not a git repository: '%s'"), gitdirenv);
 	}
 
