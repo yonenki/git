@@ -280,9 +280,11 @@ test_expect_success 'worktree repair: .git names a moved git directory by a too 
 
 # Textil keeps the textil-ext policy under the git directory and Git reads it
 # at startup, before core.longpaths is known; content that is converted from
-# memory (here hash-object --stdin) is handed to the controller through
-# <gitdir>/textil-tmp-XXXXXX. Both work for a 251-character git directory
-# (289 and 270 characters).
+# memory (here hash-object --stdin) is handed to the controller as a
+# <gitdir>/textil-tmp-XXXXXX path. For a 251-character git directory this
+# checks that the 289-character policy is read and that Git creates the
+# 270-character temp file and sends its path. The test controller answers
+# without opening that file, so reading it back is not checked here.
 test_expect_success '251-character git directory: textil-ext policy and checkin temp file' '
 	gitdir=$(long_gitdir 251 x251) &&
 	make_long_repo x251 "$gitdir" 251 &&

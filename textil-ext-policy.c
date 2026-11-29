@@ -57,18 +57,17 @@ static int b64_value(unsigned char ch)
  * characters or more. Textil keeps the policy under the git directory
  * (<gitdir>/textil/runtime/git-ext/policy.v1.json, 38 characters more) and
  * runs Git with core.longpaths=true, so the file is opened with long path
- * support ("\\?\") whatever the configuration says.
+ * support ("\\?\") whatever the configuration says. Otherwise it is open():
+ * the same path validation, and sharing that lets Textil rename a new policy
+ * over the file while it is read.
  */
 static int read_policy_file(struct strbuf *sb, const char *path)
 {
 #ifdef GIT_WINDOWS_NATIVE
-	wchar_t wpath[MAX_LONG_PATH];
 	int fd, saved_errno;
 	ssize_t len;
 
-	if (xutftowcs_path_ex(wpath, path, MAX_LONG_PATH, -1, MAX_PATH, 1) < 0)
-		return -1;
-	fd = _wopen(wpath, O_RDONLY | O_BINARY);
+	fd = mingw_open_long_path(path, O_RDONLY);
 	if (fd < 0)
 		return -1;
 	len = strbuf_read(sb, fd, 0);

@@ -216,6 +216,12 @@ int mingw_open (const char *filename, int oflags, ...);
 #define open mingw_open
 #undef OPEN_RETURNS_EINTR
 
+/*
+ * Like open() without O_CREAT, but with long path support ("\\?\") even
+ * when core.longpaths is off or not read yet (e.g. before the setup).
+ */
+int mingw_open_long_path(const char *filename, int oflags);
+
 int mingw_fgetc(FILE *stream);
 #define fgetc mingw_fgetc
 

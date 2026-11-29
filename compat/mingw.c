@@ -916,22 +916,17 @@ static int is_local_named_pipe_path(const char *filename)
 		filename[9]);
 }
 
-int mingw_open (const char *filename, int oflags, ...)
+static int mingw_open_ex(const char *filename, int oflags,
+			 int expand_long_paths, unsigned mode)
 {
 	static int append_atomically = -1;
 	typedef int (*open_fn_t)(wchar_t const *wfilename, int oflags, ...);
-	va_list args;
-	unsigned mode;
 	int fd, create = (oflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
 	wchar_t wfilename[MAX_LONG_PATH];
 	open_fn_t open_fn;
 	WIN32_FILE_ATTRIBUTE_DATA fdata;
 
 	DECLARE_PROC_ADDR(ntdll.dll, NTSTATUS, NTAPI, RtlGetLastNtStatus, void);
-
-	va_start(args, oflags);
-	mode = va_arg(args, int);
-	va_end(args);
 
 	if (!is_valid_win32_path(filename, !create)) {
 		errno = create ? EINVAL : ENOENT;
@@ -956,7 +951,8 @@ int mingw_open (const char *filename, int oflags, ...)
 
 	if (filename && !strcmp(filename, "/dev/null"))
 		wcscpy(wfilename, L"nul");
-	else if (xutftowcs_long_path(wfilename, filename) < 0)
+	else if (xutftowcs_path_ex(wfilename, filename, MAX_LONG_PATH, -1,
+				   MAX_PATH, expand_long_paths) < 0)
 		return -1;
 
 	/*
@@ -1015,6 +1011,23 @@ int mingw_open (const char *filename, int oflags, ...)
 			warning("could not mark '%s' as hidden.", filename);
 	}
 	return fd;
+}
+
+int mingw_open (const char *filename, int oflags, ...)
+{
+	va_list args;
+	unsigned mode;
+
+	va_start(args, oflags);
+	mode = va_arg(args, int);
+	va_end(args);
+
+	return mingw_open_ex(filename, oflags, are_long_paths_enabled(), mode);
+}
+
+int mingw_open_long_path(const char *filename, int oflags)
+{
+	return mingw_open_ex(filename, oflags, 1, 0);
 }
 
 static BOOL WINAPI ctrl_ignore(DWORD type UNUSED)
