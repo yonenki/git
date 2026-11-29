@@ -2577,7 +2577,8 @@ void absorb_git_dir_into_superproject(const char *path,
 			return;
 		}
 
-		if (err_code != READ_GITFILE_ERR_NOT_A_REPO)
+		if (err_code != READ_GITFILE_ERR_NOT_A_REPO &&
+		    err_code != READ_GITFILE_ERR_PATH_TOO_LONG)
 			/* We don't know what broke here. */
 			read_gitfile_error_die(err_code, path);
 

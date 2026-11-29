@@ -112,10 +112,10 @@ do
 done
 
 test_expect_success 'git directory over 220 UTF-8 bytes but not 220 characters' '
-	jp=$(repeat "あ" 60) &&
-	pad=$(repeat y $((200 - 60 - ${#TRASH_W} - 4))) &&
+	jp=$(repeat "あ" 40) &&
+	pad=$(repeat y $((200 - 40 - ${#TRASH_W} - 4))) &&
 	gitdir="j/$pad/$jp" &&
-	make_long_repo jp "$gitdir" $((200 + 2 * 60)) &&
+	make_long_repo jp "$gitdir" $((200 + 2 * 40)) &&
 	git -C seed rev-parse HEAD >expect &&
 	(
 		cd wjp &&
@@ -183,16 +183,34 @@ fsmonitor_pipe () {
 	esac
 }
 
+# Start the daemon of worktree <dir>. It is also stopped at exit, so that a
+# test failing under --immediate does not leave it running.
+start_daemon () {
+	test_atexit "git -C $1 fsmonitor--daemon stop 2>/dev/null || :" &&
+	git -C "$1" fsmonitor--daemon start
+}
+
+# "git status" in worktree <dir> got an answer from its daemon, instead of
+# falling back to a full scan after a failed query.
+status_answered_by_daemon () {
+	GIT_TRACE2_EVENT="$TRASH_W/trace-$1" \
+		git -C "$1" -c core.fsmonitor=true status --short >actual &&
+	test_must_be_empty actual &&
+	sed -n "s/.*\"category\":\"fsm_client\",\"key\":\"query\/response-length\",\"value\":\"*\([0-9]*\).*/\1/p" \
+		"trace-$1" >length &&
+	test_line_count = 1 length &&
+	test $(cat length) -gt 0
+}
+
 test_expect_success FSMONITOR_DAEMON '228-character git directory: fsmonitor pipe name is unchanged' '
 	gitdir=$(long_gitdir 228) &&
 	make_long_repo 228 "$gitdir" 228 &&
-	test_when_finished "git -C w228 fsmonitor--daemon stop" &&
-	git -C w228 fsmonitor--daemon start &&
+	start_daemon w228 &&
 	pipe=$(fsmonitor_pipe "$gitdir" path) &&
 	test $(printf "%s" "$pipe" | wc -c) = 259 &&
 	test-tool simple-ipc is-active --name="$pipe" &&
-	git -C w228 -c core.fsmonitor=true status --short >actual &&
-	test_must_be_empty actual
+	status_answered_by_daemon w228 &&
+	git -C w228 fsmonitor--daemon stop
 '
 
 for len in 229 251
@@ -200,17 +218,16 @@ do
 	test_expect_success FSMONITOR_DAEMON "$len-character git directory: fsmonitor" '
 		gitdir=$(long_gitdir $len f$len) &&
 		make_long_repo f$len "$gitdir" $len &&
-		test_when_finished "git -C wf$len fsmonitor--daemon stop" &&
-		git -C wf$len fsmonitor--daemon start &&
+		start_daemon wf$len &&
 		git -C wf$len fsmonitor--daemon status &&
 		test-tool simple-ipc is-active --name="$(fsmonitor_pipe "$gitdir" hash)" &&
-		git -C wf$len -c core.fsmonitor=true status --short >actual &&
-		test_must_be_empty actual &&
+		status_answered_by_daemon wf$len &&
 
 		# the same git directory spelled in another case and with
 		# backslashes reaches the same daemon
 		other=$(printf "%s/%s" "$TRASH_W" "$gitdir" | tr "a-z/" "A-Z\\\\") &&
-		GIT_DIR="$other" git -C wf$len fsmonitor--daemon status
+		GIT_DIR="$other" git -C wf$len fsmonitor--daemon status &&
+		git -C wf$len fsmonitor--daemon stop
 	'
 done
 
@@ -222,16 +239,41 @@ do
 		gitdir=$(long_gitdir $len) &&
 		make_long_repo $len "$gitdir" $len &&
 		test_must_fail git -C w$len status 2>err &&
-		test_grep "^fatal: gitfile points to a git directory whose path is too long: .*/w$len/.git\$" err &&
+		test_grep -Fx "fatal: gitfile points to a git directory whose path is too long: $TRASH_W/w$len/.git" err &&
 		test_must_fail env GIT_DIR="$TRASH_W/$gitdir" git -C w$len status 2>err &&
-		test_grep "^fatal: git directory path is too long: '\''$TRASH_W/$gitdir'\''\$" err
+		test_grep -Fx "fatal: git directory path is too long: '\''$TRASH_W/$gitdir'\''" err
 	'
 done
 
 test_expect_success 'recursive clone: 252-character grandchild git directory' '
 	make_nested_sources 252 &&
 	test_must_fail git clone -q --recurse-submodules p252-src r252 2>err &&
-	test_grep "^fatal: gitfile points to a git directory whose path is too long: .git\$" err
+	test_grep -Fx "fatal: gitfile points to a git directory whose path is too long: .git" err
+'
+
+# Only the git directory, not $GIT_OBJECT_DIRECTORY (e.g. the quarantine
+# directory receive-pack hands to its children), is named as too long.
+test_expect_success 'a long $GIT_OBJECT_DIRECTORY is not a long git directory' '
+	objdir="$TRASH_W/$(repeat o 150)/$(repeat o 150)" &&
+	test_must_fail env GIT_DIR=seed/.git GIT_OBJECT_DIRECTORY="$objdir" \
+		git rev-parse HEAD 2>err &&
+	test_grep -Fx "fatal: not a git repository: '\''seed/.git'\''" err
+'
+
+# A linked worktree whose .git still names the old place of a moved git
+# directory, by a path too long to open, is repaired like any other stale
+# link (core.longpaths=false: with it, the old path is merely missing).
+test_expect_success 'worktree repair: .git names a moved git directory by a too long path' '
+	git init -q mainwt &&
+	test_commit -C mainwt one &&
+	git -C mainwt worktree add -q ../linked &&
+	old="$TRASH_W/$(repeat o $((240 - ${#TRASH_W})))/mainwt/.git/worktrees/linked" &&
+	test $(printf "%s" "$old" | wc -c) = 270 &&
+	echo "gitdir: $old" >linked/.git &&
+	git -C mainwt -c core.longpaths=false worktree repair ../linked &&
+	test_grep "/mainwt/.git/worktrees/linked\$" linked/.git &&
+	test_grep ! -F "$old" linked/.git &&
+	git -C linked rev-parse HEAD
 '
 
 test_done

@@ -409,22 +409,34 @@ static int validate_headref(const char *path)
  *  - either a HEAD symlink or a HEAD file that is formatted as
  *    a proper "ref:", or a regular file HEAD that has a properly
  *    formatted sha1 object name.
+ *
+ * On failure, *path_too_long is 1 exactly when the check that failed was
+ * opening <suspect>/HEAD, <common dir>/objects or <common dir>/refs and it
+ * failed with ENAMETOOLONG (on Windows: longer than MAX_PATH while the setup
+ * has not read core.longpaths yet). It is 0 when $GIT_OBJECT_DIRECTORY is
+ * what failed, whatever its length, and when only <suspect>/commondir was too
+ * long to read: <suspect> is then checked as its own common dir, so a linked
+ * worktree's git directory usually fails with ENOENT on objects/ and is
+ * reported as not a repository.
  */
-int is_git_directory(const char *suspect)
+static int check_git_directory(const char *suspect, int *path_too_long)
 {
 	struct strbuf path = STRBUF_INIT;
 	int ret = 0;
 	size_t len;
 
-	/* a stale ENAMETOOLONG must not survive into a "no" (see setup.h) */
-	errno = 0;
+	*path_too_long = 0;
 
 	/* Check worktree-related signatures */
 	strbuf_addstr(&path, suspect);
 	strbuf_complete(&path, '/');
 	strbuf_addstr(&path, "HEAD");
-	if (validate_headref(path.buf))
+	/* a HEAD with bad contents fails without a call that sets errno */
+	errno = 0;
+	if (validate_headref(path.buf)) {
+		*path_too_long = errno == ENAMETOOLONG;
 		goto done;
+	}
 
 	strbuf_reset(&path);
 	get_common_dir(&path, suspect);
@@ -438,19 +450,30 @@ int is_git_directory(const char *suspect)
 	else {
 		strbuf_setlen(&path, len);
 		strbuf_addstr(&path, "/objects");
-		if (access(path.buf, X_OK))
+		if (access(path.buf, X_OK)) {
+			*path_too_long = errno == ENAMETOOLONG;
 			goto done;
+		}
 	}
 
 	strbuf_setlen(&path, len);
 	strbuf_addstr(&path, "/refs");
-	if (access(path.buf, X_OK))
+	if (access(path.buf, X_OK)) {
+		*path_too_long = errno == ENAMETOOLONG;
 		goto done;
+	}
 
 	ret = 1;
 done:
 	strbuf_release(&path);
 	return ret;
+}
+
+int is_git_directory(const char *suspect)
+{
+	int path_too_long;
+
+	return check_git_directory(suspect, &path_too_long);
 }
 
 int is_nonbare_repository_dir(struct strbuf *path)
@@ -1000,6 +1023,7 @@ const char *read_gitfile_gently(const char *path, int *return_error_code)
 {
 	int error_code = 0;
 	const char *slash;
+	int path_too_long;
 	struct strbuf contents = STRBUF_INIT;
 	static struct strbuf realpath = STRBUF_INIT;
 
@@ -1022,8 +1046,8 @@ const char *read_gitfile_gently(const char *path, int *return_error_code)
 		goto cleanup_return;
 	}
 #endif
-	if (!is_git_directory(contents.buf)) {
-		error_code = errno == ENAMETOOLONG ?
+	if (!check_git_directory(contents.buf, &path_too_long)) {
+		error_code = path_too_long ?
 			READ_GITFILE_ERR_PATH_TOO_LONG : READ_GITFILE_ERR_NOT_A_REPO;
 		goto cleanup_return;
 	}
@@ -1199,6 +1223,7 @@ static void repo_discover_explicit_gitdir(struct repo_discovery *discovery,
 	const char *work_tree_env = getenv(GIT_WORK_TREE_ENVIRONMENT);
 	char *gitfile;
 	int offset;
+	int path_too_long;
 
 	/*
 	 * No length check here. "'$GIT_DIR' too big" (PATH_MAX - 40) guarded a
@@ -1216,12 +1241,12 @@ static void repo_discover_explicit_gitdir(struct repo_discovery *discovery,
 		gitdirenv = gitfile;
 	}
 
-	if (!is_git_directory(gitdirenv)) {
+	if (!check_git_directory(gitdirenv, &path_too_long)) {
 		if (nongit_ok) {
 			*nongit_ok = 1;
 			goto out;
 		}
-		if (errno == ENAMETOOLONG)
+		if (path_too_long)
 			die(_("git directory path is too long: '%s'"), gitdirenv);
 		die(_("not a git repository: '%s'"), gitdirenv);
 	}
