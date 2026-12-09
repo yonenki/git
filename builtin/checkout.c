@@ -956,6 +956,16 @@ static int merge_working_tree(const struct checkout_opts *opts,
 			rollback_lock_file(&lock_file);
 			return MERGE_WORKING_TREE_UNPACK_FAILED;
 		}
+		/*
+		 * -2: the index is right, but some paths could not be
+		 * written to the work tree. As in reset_tree(), the switch
+		 * goes on, since what was written cannot be reverted, and
+		 * the command exits with an error: a path that is missing
+		 * from the work tree otherwise looks like one the user
+		 * deleted.
+		 */
+		if (ret == -2)
+			*writeout_error = 1;
 	}
 
 	if (!cache_tree_fully_valid(the_repository->index))
