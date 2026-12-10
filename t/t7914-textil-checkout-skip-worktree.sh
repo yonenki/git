@@ -36,7 +36,7 @@ test_expect_success MINGW 'mapped old skip-worktree entry reports Modified after
 	prepare_replacement mapped &&
 	(
 		cd mapped &&
-		GIT_TEST_LEGACY_DELETE=1 test-tool run-command mapped \
+		test_expect_code 1 env GIT_TEST_LEGACY_DELETE=1 test-tool run-command mapped \
 			images/runner.exe git checkout new 2>err &&
 		assert_failed_replacement
 	)
@@ -48,7 +48,7 @@ test_expect_success SANITY 'unreplaceable old skip-worktree entry reports Modifi
 	(
 		cd unreplaceable &&
 		chmod a-w images &&
-		git checkout new 2>err &&
+		test_expect_code 1 git checkout new 2>err &&
 		assert_failed_replacement
 	)
 '

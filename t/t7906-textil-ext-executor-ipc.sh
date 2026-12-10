@@ -912,13 +912,14 @@ test_expect_success 'materialize E2E: checkout writes src_path content to file' 
 # A short source range is an I/O failure of the ordinary O_EXCL output and
 # behaves like a stock Git write error: each failed output is reported and
 # removed, and its index entry is left not up to date (stock unpack_trees
-# reports check_updates failures without aborting the switch).
+# reports check_updates failures without aborting the switch). The switch
+# itself completes, and checkout exits 1 for the outputs it could not write.
 test_expect_success 'materialize E2E: short source range leaves no partial output' '
 	restart_server materialize-checkout-short-source &&
 	(
 		cd executor-ipc-repo &&
 		git checkout -f main &&
-		env \
+		test_expect_code 1 env \
 			TEXTIL_GIT_EXT_POLICY_PATH="$(pwd)/../policy-ipc-mat-takeover.json" \
 			TEXTIL_GIT_EXT_POLICY_VERSION=v1 \
 			TEXTIL_GIT_EXT_ENDPOINT="$IPC_PATH" \
