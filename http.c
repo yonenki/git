@@ -1412,8 +1412,8 @@ static CURL *get_curl_handle(void)
 		var_override(&curl_no_proxy, getenv("NO_PROXY"));
 		var_override(&curl_no_proxy, getenv("no_proxy"));
 		curl_easy_setopt(result, CURLOPT_NOPROXY, curl_no_proxy);
+		init_curl_proxy_auth(result);
 	}
-	init_curl_proxy_auth(result);
 
 	curl_easy_setopt(result, CURLOPT_TCP_KEEPALIVE, 1L);
 
