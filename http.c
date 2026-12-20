@@ -757,8 +757,10 @@ static void init_curl_proxy_auth(CURL *result)
 		int i;
 		for (i = 0; i < ARRAY_SIZE(proxy_authmethods); i++) {
 			if (!strcmp(http_proxy_authmethod, proxy_authmethods[i].name)) {
-				curl_easy_setopt(result, CURLOPT_PROXYAUTH,
-						proxy_authmethods[i].curlauth_param);
+				if (curl_easy_setopt(result, CURLOPT_PROXYAUTH,
+						     proxy_authmethods[i].curlauth_param))
+					die(_("proxy authentication method '%s' is not supported by this libcurl"),
+					    http_proxy_authmethod);
 				break;
 			}
 		}
