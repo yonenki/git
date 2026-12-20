@@ -3,6 +3,44 @@
 test_description="test fetching through http proxy"
 
 . ./test-lib.sh
+
+# libcurl 8.24.0 removed NTLM. Older builds may still support it.
+test_lazy_prereq LIBCURL_WITHOUT_NTLM '
+	build_option libcurl |
+	awk -F. '\''($1 > 8 || ($1 == 8 && $2 >= 24)) { removed = 1 }
+		END { exit !removed }'\''
+'
+
+test_set_port PROXY_PORT
+
+test_expect_success LIBCURL_WITHOUT_NTLM 'unsupported explicit NTLM proxy auth fails before connecting' '
+	test_expect_code 128 env GIT_TRACE_CURL=1 no_proxy= NO_PROXY= \
+		git -c "http.proxy=http://proxuser:proxpass@127.0.0.1:$PROXY_PORT" \
+		-c http.proxyAuthMethod=ntlm ls-remote http://example.invalid/repo.git 2>err &&
+	test_grep "proxy authentication method '\''ntlm'\'' is not supported by this libcurl" err &&
+	test_grep ! "== Info:.*Trying" err &&
+	test_grep ! "Proxy-Authorization:" err
+'
+
+test_expect_success LIBCURL_WITHOUT_NTLM 'NTLM proxy auth does not block a direct connection' '
+	(
+		sane_unset http_proxy HTTP_PROXY all_proxy ALL_PROXY &&
+		test_must_fail env GIT_TRACE_CURL=1 git -c http.proxyAuthMethod=ntlm \
+			ls-remote "http://127.0.0.1:$PROXY_PORT/repo.git" 2>err
+	) &&
+	test_grep "== Info:.*Trying 127.0.0.1:$PROXY_PORT" err &&
+	test_grep ! "proxy authentication method" err
+'
+
+test_expect_success LIBCURL_WITHOUT_NTLM 'NTLM proxy auth does not block a remote that disables the proxy' '
+	test_must_fail env GIT_TRACE_CURL=1 git -c http.proxyAuthMethod=ntlm \
+		-c "http.proxy=http://127.0.0.2:$PROXY_PORT" \
+		-c "remote.direct.url=http://127.0.0.1:$PROXY_PORT/repo.git" \
+		-c remote.direct.proxy= ls-remote direct 2>err &&
+	test_grep "== Info:.*Trying 127.0.0.1:$PROXY_PORT" err &&
+	test_grep ! "proxy authentication method" err
+'
+
 . "$TEST_DIRECTORY"/lib-httpd.sh
 
 LIB_HTTPD_PROXY=1
