@@ -289,7 +289,7 @@ test_expect_success 'preflight: materialize-only rule does not trigger preflight
 	EOF
 	(
 		cd preflight-repo &&
-		env \
+		test_expect_code 1 env \
 			TEXTIL_GIT_EXT_POLICY_PATH="$POLICY_PATH" \
 			TEXTIL_GIT_EXT_POLICY_VERSION=v1 \
 			git checkout with-lfs 2>err &&
