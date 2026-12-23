@@ -40,9 +40,14 @@ prepare_asset () {
 	oid sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 	size $1
 	EOF
-	oid=$(git hash-object -w pointer) &&
+	prepare_pointer "$2"
+}
+
+# As prepare_asset, with the text that "pointer" already has.
+prepare_pointer () {
+	oid=$(git hash-object -w --no-filters pointer) &&
 	git update-index --add --cacheinfo "100644,$oid,asset.bin" &&
-	test-tool genzeros "$2" >asset.bin &&
+	test-tool genzeros "$1" >asset.bin &&
 	printf "asset.bin\0" | git update-index --textil-materialized -z --stdin
 }
 
@@ -90,6 +95,32 @@ test_expect_success 'an asset without a recorded stat is modified without a conv
 	test-tool genzeros 1 >>asset.bin &&
 	assert_modified_without_clean
 '
+
+test_expect_success 'a pointer with CRLF line endings names the size' '
+	printf "version https://git-lfs.github.com/spec/v1\r\noid sha256:%s\r\nsize 10000\r\n" \
+		aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa >pointer &&
+	prepare_pointer 10000 &&
+	test-tool genzeros 1 >>asset.bin &&
+	assert_modified_without_clean
+'
+
+# What the clean conversion does not accept as a pointer names no size.
+for case in \
+	"no size:" \
+	"a second size:size 10000\nsize 10000\n" \
+	"a size beyond 64 bits:size 18446744073709561616\n" \
+	"a size that is no decimal:size 0x2710\n" \
+	"an extension:size 10000\next-0-foo sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" \
+	"another line:size 10000\nother\n"
+do
+	test_expect_success "a pointer with ${case%%:*} compares content" "
+		printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\n${case#*:}' \
+			aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa >pointer &&
+		prepare_pointer 10000 &&
+		test-tool genzeros 1 >>asset.bin &&
+		assert_content_compared
+	"
+done
 
 test_expect_success 'an equal size compares content' '
 	prepare_asset 10000 10000 &&
