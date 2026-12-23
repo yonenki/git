@@ -184,14 +184,11 @@ static int istream_source(struct odb_stream **out,
 			  struct object_database *odb,
 			  const struct object_id *oid, unsigned flags)
 {
-	struct odb_source *source;
 	struct object_info oi = OBJECT_INFO_INIT;
 
-	if (!odb_source_read_object_stream(out, odb->inmemory_objects, oid))
+	if (!odb_source_read_object_stream(out, odb->inmemory_objects, oid) ||
+	    !odb_source_read_object_stream(out, odb->source, oid))
 		return 0;
-	for (source = odb->sources; source; source = source->next)
-		if (!odb_source_read_object_stream(out, source, oid))
-			return 0;
 
 	/*
 	 * Retain ODB reprepare, alternates, promisor and corruption handling,
@@ -200,11 +197,9 @@ static int istream_source(struct odb_stream **out,
 	 */
 	if (odb_read_object_info_extended(odb, oid, &oi, flags))
 		return -1;
-	if (!odb_source_read_object_stream(out, odb->inmemory_objects, oid))
+	if (!odb_source_read_object_stream(out, odb->inmemory_objects, oid) ||
+	    !odb_source_read_object_stream(out, odb->source, oid))
 		return 0;
-	for (source = odb->sources; source; source = source->next)
-		if (!odb_source_read_object_stream(out, source, oid))
-			return 0;
 	return -1;
 }
 
@@ -298,7 +293,7 @@ int odb_stream_blob_to_fd(struct object_database *odb,
 	}
 	for (;;) {
 		char buf[1024 * 16];
-		ssize_t wrote, holeto;
+		ssize_t holeto;
 		ssize_t readlen = odb_stream_read(st, buf, sizeof(buf));
 
 		if (readlen < 0)
@@ -321,9 +316,7 @@ int odb_stream_blob_to_fd(struct object_database *odb,
 			goto close_and_exit;
 		else
 			kept = 0;
-		wrote = write_in_full(fd, buf, readlen);
-
-		if (wrote < 0)
+		if (write_in_full(fd, buf, readlen) < 0)
 			goto close_and_exit;
 	}
 	if (kept && (lseek(fd, kept - 1, SEEK_CUR) == (off_t) -1 ||

@@ -175,6 +175,14 @@ static curl_easy_setopt_pointer_type curl_easy_setopt_pointer_func;
 typedef CURLcode (*curl_easy_setopt_off_t_type)(CURL *curl, CURLoption opt, curl_off_t value);
 static curl_easy_setopt_off_t_type curl_easy_setopt_off_t_func;
 
+typedef time_t (*curl_getdate_type)(const char *p, const time_t *unused);
+static curl_getdate_type curl_getdate_func;
+
+#ifdef GIT_CURL_HAVE_CURL_EASY_HEADER
+typedef CURLHcode (*curl_easy_header_type)(CURL *curl, const char *name, size_t index, unsigned int origin, int request, struct curl_header **hout);
+static curl_easy_header_type curl_easy_header_func;
+#endif
+
 #ifdef GIT_CURL_HAVE_CURL_URL
 typedef CURLU *(*curl_url_type)(void);
 static curl_url_type curl_url_func;
@@ -235,6 +243,12 @@ static void lazy_load_curl(void)
 	curl_easy_perform_func = (curl_easy_perform_type)load_function(libcurl, "curl_easy_perform");
 	curl_easy_cleanup_func = (curl_easy_cleanup_type)load_function(libcurl, "curl_easy_cleanup");
 	curl_easy_duphandle_func = (curl_easy_duphandle_type)load_function(libcurl, "curl_easy_duphandle");
+
+	curl_getdate_func = (curl_getdate_type)load_function(libcurl, "curl_getdate");
+
+#ifdef GIT_CURL_HAVE_CURL_EASY_HEADER
+	curl_easy_header_func = (curl_easy_header_type)load_function(libcurl, "curl_easy_header");
+#endif
 
 #ifdef GIT_CURL_HAVE_CURL_URL
 	curl_url_func = (curl_url_type)load_function(libcurl, "curl_url");
@@ -394,6 +408,20 @@ CURL *curl_easy_duphandle(CURL *curl)
 	lazy_load_curl();
 	return curl_easy_duphandle_func(curl);
 }
+
+time_t curl_getdate(const char *p, const time_t *unused)
+{
+	lazy_load_curl();
+	return curl_getdate_func(p, unused);
+}
+
+#ifdef GIT_CURL_HAVE_CURL_EASY_HEADER
+CURLHcode curl_easy_header(CURL *curl, const char *name, size_t index, unsigned int origin, int request, struct curl_header **hout)
+{
+	lazy_load_curl();
+	return curl_easy_header_func(curl, name, index, origin, request, hout);
+}
+#endif
 
 #ifdef GIT_CURL_HAVE_CURL_URL
 CURLU *curl_url(void)
