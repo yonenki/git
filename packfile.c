@@ -1100,7 +1100,7 @@ static enum object_type packed_to_object_type(struct repository *r,
 			if (!overflow)
 				overflow = mks_tempfile_t("git-delta-metadata-XXXXXX");
 			if (!overflow ||
-			    write_in_full(get_tempfile_fd(overflow), &obj_offset, sizeof(obj_offset)) != sizeof(obj_offset)) {
+			    write_in_full(get_tempfile_fd(overflow), &obj_offset, sizeof(obj_offset)) < 0) {
 				error_errno("unable to spool packed delta metadata");
 				type = OBJ_BAD;
 				goto out;
@@ -2222,7 +2222,7 @@ static int spool_pack_stream(struct odb_stream *stream, struct tempfile *file)
 	ssize_t n;
 
 	while ((n = odb_stream_read(stream, buf, sizeof(buf))) > 0)
-		if (write_in_full(get_tempfile_fd(file), buf, n) != n) {
+		if (write_in_full(get_tempfile_fd(file), buf, n) < 0) {
 			error_errno("unable to spool packed object");
 			return PATCH_DELTA_IO;
 		}
@@ -2300,7 +2300,7 @@ int packfile_read_object_stream(struct odb_stream **out,
 				goto out;
 			}
 		}
-		if (write_in_full(get_tempfile_fd(chain), &step, sizeof(step)) != sizeof(step)) {
+		if (write_in_full(get_tempfile_fd(chain), &step, sizeof(step)) < 0) {
 			error_errno("unable to write delta chain spool");
 			goto out;
 		}

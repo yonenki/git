@@ -439,7 +439,7 @@ static char *shell_prompt(const char *prompt, int echo)
 	if (start_command(&child))
 		return NULL;
 
-	if (write_in_full(child.in, prompt, prompt_len) != prompt_len) {
+	if (write_in_full(child.in, prompt, prompt_len) < 0) {
 		error("could not write to prompt script");
 		close(child.in);
 		goto ret;
