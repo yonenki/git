@@ -168,9 +168,14 @@ struct tmp_objdir *tmp_objdir_create(struct repository *r,
 	 * Use a string starting with tmp_ so that the builtin/prune.c code
 	 * can recognize any stale objdirs left behind by a crash and delete
 	 * them.
+	 *
+	 * The path is absolute because the Windows filesystem cache holds the
+	 * listing of a relative directory for the whole command. Looking up an
+	 * object here would then hide the objects written afterwards from the
+	 * migration.
 	 */
 	strbuf_addf(&t->path, "%s/tmp_objdir-%s-XXXXXX",
-		    repo_get_object_directory(r), prefix);
+		    absolute_path(repo_get_object_directory(r)), prefix);
 
 	if (!is_absolute_path(t->path.buf))
 		chdir_notify_register(tmp_objdir_reparent, t);

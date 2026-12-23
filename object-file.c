@@ -495,6 +495,8 @@ struct odb_transaction_files {
 
 	struct tmp_objdir *objdir;
 	struct transaction_packfile packfile;
+	/* A loose object awaits the hardware flush of the commit. */
+	unsigned int needs_hardware_flush : 1;
 
 	struct strvec pack_names;
 	struct tempfile **pack_lockfiles;
@@ -524,7 +526,9 @@ void odb_transaction_files_fsync(struct odb_transaction *base,
 		if (errno == ENOSYS)
 			warning(_("core.fsyncMethod = batch is unsupported on this platform"));
 		fsync_or_die(fd, filename);
+		return;
 	}
+	transaction->needs_hardware_flush = 1;
 }
 
 /*
@@ -1508,7 +1512,14 @@ static int odb_transaction_files_commit(struct odb_transaction *base)
 	flush_packfile_transaction(transaction);
 
 	if (transaction->objdir) {
-		if (batch_fsync_enabled(FSYNC_COMPONENT_LOOSE_OBJECT))
+		/*
+		 * A transaction that wrote no loose object has nothing to make
+		 * durable. The children of receive-pack write into its
+		 * transaction from their own processes.
+		 */
+		if (transaction->needs_hardware_flush ||
+		    ((transaction->flags & ODB_TRANSACTION_RECEIVE) &&
+		     batch_fsync_enabled(FSYNC_COMPONENT_LOOSE_OBJECT)))
 			flush_batched_fsync(transaction->base.source->odb->repo);
 
 		if (write_pack_lockfiles(transaction))
