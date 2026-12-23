@@ -374,8 +374,12 @@ static int ce_compare_data(struct index_state *istate,
 			   struct stat *st)
 {
 	int match = -1;
-	int fd = textil_ext_open_clean_input(istate, ce->name);
+	int fd;
 
+	if (textil_ext_lfs_size_differs(istate, ce->name, &ce->oid, st->st_size))
+		return 1;
+
+	fd = textil_ext_open_clean_input(istate, ce->name);
 	if (fd >= 0) {
 		struct object_id oid;
 		if (!index_fd_with_input_path(istate, &oid, fd, st, OBJ_BLOB,

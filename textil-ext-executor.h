@@ -229,6 +229,21 @@ int textil_ext_blob_oid_is_lfs_pointer(
 	struct strbuf *err);
 
 /*
+ * Whether the size alone proves that the worktree file at path, a regular file
+ * of file_size bytes, differs from the indexed blob oid.
+ *
+ * Returns 1 only when the checkin takeover cleans path as LFS, the blob is an
+ * LFS pointer naming another size, and the file is too large to hold pointer
+ * text itself. Otherwise returns 0 and the content must be compared. Never
+ * reads the file and never fetches a missing blob.
+ */
+int textil_ext_lfs_size_differs(
+	struct index_state *istate,
+	const char *path,
+	const struct object_id *oid,
+	off_t file_size);
+
+/*
  * High-level helper: resolve and copy a single file to an open fd.
  *
  * Builds a 1-item materialize batch from the eval_result and file metadata,
