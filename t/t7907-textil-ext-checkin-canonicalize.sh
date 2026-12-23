@@ -104,7 +104,7 @@ test_expect_success 'setup: create repo with pointer in index' '
 
 		# Force later status runs to re-compare content instead of
 		# trusting the cached stat tuple from the commit.
-		test-tool chmtime =+1 a.bin
+		test-tool chmtime =+3600 a.bin
 	)
 '
 
