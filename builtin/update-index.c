@@ -54,7 +54,6 @@ static int mark_fsmonitor_only;
 static int ignore_skip_worktree_entries;
 static int textil_materialized;
 static int textil_materialized_if_unchanged;
-static time_t textil_materialized_latest_mtime;
 #define MARK_FLAG 1
 #define UNMARK_FLAG 2
 static struct strbuf mtime_dir = STRBUF_INIT;
@@ -265,8 +264,6 @@ static int mark_ce_flags(const char *path, int flag, int mark)
 static void record_textil_materialized_stat(struct cache_entry *ce, struct stat *st)
 {
 	fill_stat_cache_info(the_repository->index, ce, st);
-	if (textil_materialized_latest_mtime < st->st_mtime)
-		textil_materialized_latest_mtime = st->st_mtime;
 	/* Callers decide whether skip-worktree may be cleared. */
 	ce->ce_flags |= CE_UPDATE_IN_BASE;
 	mark_fsmonitor_invalid(the_repository->index, ce);
@@ -307,7 +304,6 @@ static uintmax_t materialized_number(const char **cursor, char separator)
 static void read_textil_materialized_stats(void)
 {
 	struct strbuf buf = STRBUF_INIT;
-	int use_nanosec = repo_config_values(the_repository)->use_nanosec;
 
 	setup_work_tree(the_repository);
 	while (!strbuf_getwholeline(&buf, stdin, '\0')) {
@@ -362,9 +358,8 @@ static void read_textil_materialized_stats(void)
 				 (unsigned int)st.st_ino != (unsigned int)ino ||
 				 (unsigned int)st.st_uid != (unsigned int)uid ||
 				 (unsigned int)st.st_gid != (unsigned int)gid ||
-				 (use_nanosec &&
-				  (ST_MTIME_NSEC(st) != mtime_nsec ||
-				   ST_CTIME_NSEC(st) != ctime_nsec)))
+				 ST_MTIME_NSEC(st) != mtime_nsec ||
+				 ST_CTIME_NSEC(st) != ctime_nsec)
 				reason = "worktree stat changed";
 			else {
 				convert_attrs(the_repository->index, &ca, path);
@@ -1470,16 +1465,6 @@ int cmd_update_index(int argc,
 	}
 
 	if (the_repository->index->cache_changed || force_write) {
-		/*
-		 * A second-resolution index would consider files written in the
-		 * current second racily clean and read their contents on the next
-		 * status.  Wait only when this materialized batch actually needs the
-		 * timestamp boundary; the work remains independent of file size.
-		 */
-		if ((textil_materialized || textil_materialized_if_unchanged) &&
-		    !repo_config_values(the_repository)->use_nanosec &&
-		    time(NULL) <= textil_materialized_latest_mtime)
-			sleep(1);
 		if (newfd < 0) {
 			if (refresh_args.flags & REFRESH_QUIET)
 				exit(128);
