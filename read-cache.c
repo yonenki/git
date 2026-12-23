@@ -2922,7 +2922,14 @@ static int do_write_index(struct index_state *istate, struct tempfile *tempfile,
 	f = hashfd(the_repository->hash_algo, tempfile->fd, tempfile->filename.buf);
 
 	prepare_repo_settings(r);
-	f->skip_hash = r->settings.index_skip_hash;
+	/*
+	 * The shared index, the only one written without extensions, always
+	 * gets its checksum: the main index names it by that value, and readers
+	 * take an all-zero name as "no shared index", which would drop every
+	 * entry it holds.
+	 */
+	f->skip_hash = r->settings.index_skip_hash &&
+		       write_extensions != WRITE_NO_EXTENSION;
 
 	for (i = removed = extended = 0; i < entries; i++) {
 		if (cache[i]->ce_flags & CE_REMOVE)
