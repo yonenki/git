@@ -123,7 +123,8 @@ core.useNanosec::
 	comparisons between the index and the working tree (if Git
 	was compiled to respect this option).
 	This is unsafe on some platforms;
-	see link:technical/racy-git.html[Racy Git]. False by default.
+	see link:technical/racy-git.html[Racy Git]. False by default,
+	unless Git was built with `DEFAULT_USE_NANOSEC`.
 
 core.splitIndex::
 	If true, the split-index feature of the index will be used.

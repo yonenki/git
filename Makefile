@@ -203,6 +203,10 @@ include shared.mak
 # Define NO_NSEC if your "struct stat" does not have "st_ctim.tv_nsec"
 # available.
 #
+# Define DEFAULT_USE_NANOSEC if core.useNanosec should be true when it is not
+# configured. An explicit core.useNanosec=false still wins. NO_NSEC turns this
+# off.
+#
 # Define USE_STDEV below if you want git to care about the underlying device
 # change being considered an inode change from the update-index perspective.
 #
@@ -1974,6 +1978,8 @@ ifdef NO_NORETURN
 endif
 ifdef NO_NSEC
 	BASIC_CFLAGS += -DNO_NSEC
+else ifdef DEFAULT_USE_NANOSEC
+	BASIC_CFLAGS += -DDEFAULT_USE_NANOSEC=1
 endif
 ifdef SNPRINTF_RETURNS_BOGUS
 	COMPAT_CFLAGS += -DSNPRINTF_RETURNS_BOGUS
@@ -3374,6 +3380,7 @@ endif
 GIT-BUILD-OPTIONS: FORCE
 	@sed \
 		-e "s!@BROKEN_PATH_FIX@!\'$(BROKEN_PATH_FIX)\'!" \
+		-e "s|@DEFAULT_USE_NANOSEC@|\'$(if $(NO_NSEC),,$(DEFAULT_USE_NANOSEC))\'|" \
 		-e "s|@DIFF@|\'$(DIFF)\'|" \
 		-e "s|@FSMONITOR_DAEMON_BACKEND@|\'$(FSMONITOR_DAEMON_BACKEND)\'|" \
 		-e "s|@FSMONITOR_OS_SETTINGS@|\'$(FSMONITOR_OS_SETTINGS)\'|" \

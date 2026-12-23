@@ -760,6 +760,10 @@ int git_default_config(const char *var, const char *value,
 	return 0;
 }
 
+#ifndef DEFAULT_USE_NANOSEC
+#define DEFAULT_USE_NANOSEC 0
+#endif
+
 void repo_config_values_init(struct repo_config_values *cfg)
 {
 	/* section "core" config values */
@@ -787,7 +791,7 @@ void repo_config_values_init(struct repo_config_values *cfg)
 	cfg->ignore_case = 0;
 	cfg->trust_executable_bit = 1;
 	cfg->has_symlinks = platform_has_symlinks();
-	cfg->use_nanosec = 0;
+	cfg->use_nanosec = DEFAULT_USE_NANOSEC;
 
 	/* section "sparse" config values */
 	cfg->sparse_expect_files_outside_of_patterns = 0;

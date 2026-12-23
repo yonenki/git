@@ -1002,6 +1002,7 @@ integration_tests = [
   't7915-textil-head-projection.sh',
   't7916-textil-add-pack-objects.sh',
   't7917-textil-checkout-output-index.sh',
+  't7919-textil-nanosec-default.sh',
   't8001-annotate.sh',
   't8002-blame.sh',
   't8003-blame-corner-cases.sh',
