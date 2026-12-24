@@ -162,6 +162,19 @@ test_expect_success 'conditional materialized stat skips rewritten worktree' '
 	test_path_is_missing clean-filter.log
 '
 
+# The caller proves what it wrote by the full file time, however coarsely
+# status compares it.
+test_expect_success 'conditional materialized stat skips a rewrite of the same second' '
+	test_config core.useNanosec false &&
+	prepare_conditional_record &&
+	other_mtime="${mtime% *} $(((${mtime#* } + 100) % 1000000000))" &&
+	printf "%s 20 %s %s %s %s\tasset.bin\0" \
+		"$pointer_oid" "$other_mtime" "$ctime" "$devino" "$uidgid" >record &&
+	record_conditional &&
+	git ls-files --debug asset.bin >after-stat &&
+	test_cmp before-stat after-stat
+'
+
 test_expect_success 'conditional materialized stat keeps skip-worktree' '
 	prepare_conditional_record &&
 	git update-index --skip-worktree asset.bin &&

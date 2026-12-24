@@ -54,9 +54,6 @@ static int mark_fsmonitor_only;
 static int ignore_skip_worktree_entries;
 static int textil_materialized;
 static int textil_materialized_if_unchanged;
-#ifndef USE_NSEC
-static time_t textil_materialized_latest_mtime;
-#endif
 #define MARK_FLAG 1
 #define UNMARK_FLAG 2
 static struct strbuf mtime_dir = STRBUF_INIT;
@@ -137,7 +134,7 @@ static void xrmdir(const char *path)
 static void avoid_racy(void)
 {
 	/*
-	 * not use if we could usleep(10) if USE_NSEC is defined. The
+	 * not use if we could usleep(10) if core.useNanosec is enabled. The
 	 * field nsec could be there, but the OS could choose to
 	 * ignore it?
 	 */
@@ -267,10 +264,6 @@ static int mark_ce_flags(const char *path, int flag, int mark)
 static void record_textil_materialized_stat(struct cache_entry *ce, struct stat *st)
 {
 	fill_stat_cache_info(the_repository->index, ce, st);
-#ifndef USE_NSEC
-	if (textil_materialized_latest_mtime < st->st_mtime)
-		textil_materialized_latest_mtime = st->st_mtime;
-#endif
 	/* Callers decide whether skip-worktree may be cleared. */
 	ce->ce_flags |= CE_UPDATE_IN_BASE;
 	mark_fsmonitor_invalid(the_repository->index, ce);
@@ -364,12 +357,9 @@ static void read_textil_materialized_stats(void)
 				 (unsigned int)st.st_dev != (unsigned int)dev ||
 				 (unsigned int)st.st_ino != (unsigned int)ino ||
 				 (unsigned int)st.st_uid != (unsigned int)uid ||
-				 (unsigned int)st.st_gid != (unsigned int)gid
-#ifdef USE_NSEC
-				 || ST_MTIME_NSEC(st) != mtime_nsec ||
-				 ST_CTIME_NSEC(st) != ctime_nsec
-#endif
-				)
+				 (unsigned int)st.st_gid != (unsigned int)gid ||
+				 ST_MTIME_NSEC(st) != mtime_nsec ||
+				 ST_CTIME_NSEC(st) != ctime_nsec)
 				reason = "worktree stat changed";
 			else {
 				convert_attrs(the_repository->index, &ca, path);
@@ -1475,17 +1465,6 @@ int cmd_update_index(int argc,
 	}
 
 	if (the_repository->index->cache_changed || force_write) {
-#ifndef USE_NSEC
-		/*
-		 * A second-resolution index would consider files written in the
-		 * current second racily clean and read their contents on the next
-		 * status.  Wait only when this materialized batch actually needs the
-		 * timestamp boundary; the work remains independent of file size.
-		 */
-		if ((textil_materialized || textil_materialized_if_unchanged) &&
-		    time(NULL) <= textil_materialized_latest_mtime)
-			sleep(1);
-#endif
 		if (newfd < 0) {
 			if (refresh_args.flags & REFRESH_QUIET)
 				exit(128);

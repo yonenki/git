@@ -1044,8 +1044,7 @@ done:
 /* Keep in sync with textil-source-pointer's MAX_SOURCE_POINTER_BYTES. */
 #define TEXTIL_EXT_MAX_SOURCE_POINTER_BLOB_SIZE 1024
 
-static const char lfs_pointer_version_line[] =
-	"version https://git-lfs.github.com/spec/v1";
+static const char lfs_pointer_version[] = "https://git-lfs.github.com/spec/v1";
 
 static int is_ascii_hex_n(const char *s, size_t len)
 {
@@ -1058,68 +1057,74 @@ static int is_ascii_hex_n(const char *s, size_t len)
 	return 1;
 }
 
-static const char *trim_ascii_space(const char *start, const char *end,
-				    const char **trimmed_end)
+static void trim_ascii_space(const char **start, size_t *len)
 {
-	while (start < end && (*start == ' ' || *start == '\t'))
-		start++;
-	while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
-		end--;
-	*trimmed_end = end;
-	return start;
+	while (*len && isspace(**start)) {
+		(*start)++;
+		(*len)--;
+	}
+	while (*len && isspace((*start)[*len - 1]))
+		(*len)--;
 }
 
-static int blob_content_is_lfs_pointer(const char *buf, size_t len)
+/*
+ * The pointer grammar of the Textil clean conversion, without extensions:
+ * LF or CRLF lines, the version first, and every field exactly once. Keep in
+ * sync with textil-git-filter's StandardLfsPointer::from_clean_input().
+ */
+static int blob_content_is_lfs_pointer(const char *buf, size_t len,
+				       uint64_t *size_out)
 {
 	const char *p = buf;
 	const char *end = buf + len;
-	int has_version = 0, has_oid = 0;
+	int has_version = 0, has_oid = 0, has_size = 0;
+	uint64_t size = 0;
 
 	while (p < end) {
 		const char *line_end = memchr(p, '\n', end - p);
-		const char *trimmed_end;
-		const char *line;
-		size_t line_len;
+		const char *next = line_end ? line_end + 1 : end;
+		const char *value = p;
+		size_t line_len = (line_end ? line_end : end) - p;
 
-		if (!line_end)
-			line_end = end;
+		if (line_end && line_len && p[line_len - 1] == '\r')
+			line_len--;
 
-		line = trim_ascii_space(p, line_end, &trimmed_end);
-		line_len = trimmed_end - line;
-
-		if (!line_len) {
-			p = (line_end < end) ? line_end + 1 : end;
-			continue;
-		}
-
-		if (line_len == strlen(lfs_pointer_version_line) &&
-		    !memcmp(line, lfs_pointer_version_line, line_len)) {
-			has_version = 1;
-		} else if (line_len > strlen("oid sha256:") &&
-			   !memcmp(line, "oid sha256:", strlen("oid sha256:"))) {
-			const char *oid = line + strlen("oid sha256:");
-			size_t oid_len = trimmed_end - oid;
-
-			if (oid_len != 64 || !is_ascii_hex_n(oid, oid_len))
+		if (skip_prefix_mem(p, line_len, "version ", &value, &line_len)) {
+			if (has_version++ ||
+			    !skip_prefix_mem(value, line_len, lfs_pointer_version,
+					     &value, &line_len) ||
+			    line_len)
 				return 0;
-			has_oid = 1;
-		} else if (line_len > strlen("size ") &&
-			   !memcmp(line, "size ", strlen("size "))) {
-			const char *size_val = line + strlen("size ");
-			size_t i;
-
-			for (i = 0; size_val + i < trimmed_end; i++) {
-				if (!isdigit(size_val[i]))
+		} else if (!has_version) {
+			return 0;
+		} else if (skip_prefix_mem(p, line_len, "oid sha256:", &value, &line_len)) {
+			trim_ascii_space(&value, &line_len);
+			if (has_oid++ || line_len != 64 ||
+			    !is_ascii_hex_n(value, line_len))
+				return 0;
+		} else if (skip_prefix_mem(p, line_len, "size ", &value, &line_len)) {
+			trim_ascii_space(&value, &line_len);
+			if (has_size++ || !line_len)
+				return 0;
+			for (; line_len; value++, line_len--) {
+				if (!isdigit(*value) ||
+				    unsigned_mult_overflows(size, (uint64_t)10) ||
+				    unsigned_add_overflows(size * 10, (uint64_t)(*value - '0')))
 					return 0;
+				size = size * 10 + (*value - '0');
 			}
-		} else {
+		} else if (line_len) {
 			return 0;
 		}
 
-		p = (line_end < end) ? line_end + 1 : end;
+		p = next;
 	}
 
-	return has_version && has_oid;
+	if (!has_version || !has_oid || !has_size)
+		return 0;
+	if (size_out)
+		*size_out = size;
+	return 1;
 }
 
 static int blob_oid_is_pointer(
@@ -1159,7 +1164,7 @@ static int blob_oid_is_pointer(
 
 	*is_pointer = source_prefix ?
 		starts_with(blob, source_prefix) :
-		blob_content_is_lfs_pointer(blob, size);
+		blob_content_is_lfs_pointer(blob, size, NULL);
 	if (*is_pointer && pointer_hex) {
 		char *hex = xmalloc(size * 2 + 1);
 		for (size_t i = 0; i < size; i++) {
@@ -1179,6 +1184,50 @@ int textil_ext_blob_oid_is_lfs_pointer(
 	struct strbuf *err)
 {
 	return blob_oid_is_pointer(oid, NULL, is_pointer, NULL, err);
+}
+
+int textil_ext_lfs_size_differs(
+	struct index_state *istate,
+	const char *path,
+	const struct object_id *oid,
+	off_t file_size)
+{
+	const unsigned flags = OBJECT_INFO_SKIP_FETCH_OBJECT | OBJECT_INFO_QUICK;
+	struct object_database *odb = istate->repo->objects;
+	struct object_info oi = OBJECT_INFO_INIT;
+	struct textil_ext_eval_result eval;
+	struct conv_attrs ca;
+	const char *filter_name;
+	uint64_t pointer_size;
+	size_t blob_size;
+	void *blob;
+	int is_pointer;
+
+	if (!textil_ext_policy_is_active() ||
+	    file_size <= TEXTIL_EXT_MAX_POINTER_BLOB_SIZE)
+		return 0;
+
+	convert_attrs(istate, &ca, path);
+	filter_name = conv_attrs_filter_name(&ca);
+	if (!filter_name || strcmp(filter_name, "lfs") ||
+	    !textil_ext_identity_conversion(&ca))
+		return 0;
+	textil_ext_evaluate_for_checkin(filter_name, 1, &eval);
+	if (!eval.matched || eval.action != TEXTIL_ACTION_TAKEOVER)
+		return 0;
+
+	/* A path that only recently became LFS may still index a large asset. */
+	oi.sizep = &blob_size;
+	if (odb_read_object_info_extended(odb, oid, &oi, flags) ||
+	    blob_size > TEXTIL_EXT_MAX_POINTER_BLOB_SIZE)
+		return 0;
+	oi.contentp = &blob;
+	if (odb_read_object_info_extended(odb, oid, &oi, flags))
+		return 0;
+
+	is_pointer = blob_content_is_lfs_pointer(blob, blob_size, &pointer_size);
+	free(blob);
+	return is_pointer && pointer_size != (uint64_t)file_size;
 }
 
 static int blob_oid_is_takeover_candidate(

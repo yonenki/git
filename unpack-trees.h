@@ -124,9 +124,6 @@ enum update_sparsity_result {
 enum update_sparsity_result update_sparsity(struct unpack_trees_options *options,
 					    struct pattern_list *pl);
 
-int verify_uptodate(const struct cache_entry *ce,
-		    struct unpack_trees_options *o);
-
 /* Metadata only: 1 absent with safe ancestors, 0 collision, -1 stat error.
  * path is caller-owned scratch, reusable across targets.
  */

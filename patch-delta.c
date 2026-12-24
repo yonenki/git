@@ -205,7 +205,7 @@ enum patch_delta_result patch_delta_to_file(int base_fd, size_t base_size,
 			while (size) {
 				n = size < sizeof(buffer) ? size : sizeof(buffer);
 				if (pread_in_full(base_fd, buffer, n, offset) != (ssize_t)n ||
-				    write_in_full(result_fd, buffer, n) != (ssize_t)n) {
+				    write_in_full(result_fd, buffer, n) < 0) {
 					error_errno("unable to copy delta base");
 					return PATCH_DELTA_IO;
 				}
@@ -215,7 +215,7 @@ enum patch_delta_result patch_delta_to_file(int base_fd, size_t base_size,
 		} else if (cmd) {
 			if (cmd > remaining || read_delta_bytes(&reader, buffer, cmd))
 				goto bad_length;
-			if (write_in_full(result_fd, buffer, cmd) != cmd) {
+			if (write_in_full(result_fd, buffer, cmd) < 0) {
 				error_errno("unable to write delta literal");
 				return PATCH_DELTA_IO;
 			}
