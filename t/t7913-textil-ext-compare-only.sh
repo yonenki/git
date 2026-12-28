@@ -438,15 +438,16 @@ requests_of () {
 for command in "status --porcelain" "diff --raw" "diff --name-only" \
 	"diff --name-status" "diff --stat" "diff --numstat" "diff --shortstat" \
 	"diff --dirstat" "diff --summary" "diff --check" "diff --quiet" \
+	"diff --quiet --no-ext-diff" \
 	"diff HEAD --stat" "update-index --refresh"
 do
-	test_expect_success "$command asks for the hash alone" '
+	test_expect_success "$command asks for the hash alone, once" '
 		prepare_repo "hash-$test_count" &&
 		(
 			cd "hash-$test_count" && printf "ONE\ntwo\nthree\n" >file.txt &&
 			ENDPOINT="$IPC_PATH" && requests_of $command &&
 			echo "checkin deferred=0 items=1 content=hash" >expect &&
-			sort -u log >actual && test_cmp expect actual
+			test_cmp expect log
 		)
 	'
 done
@@ -482,6 +483,35 @@ test_expect_success 'add -p and stash -p ask for the content to be stored' '
 		ENDPOINT="$IPC_PATH" && echo q >answers &&
 		requests_of add -p <answers && grep -v "content=hash" log &&
 		requests_of stash -p <answers && grep -v "content=hash" log
+	)
+'
+
+test_expect_success 'status looks for renames without storing' '
+	prepare_repo status-rename &&
+	(
+		cd status-rename && mv file.txt moved.txt && echo four >>moved.txt &&
+		git add -N moved.txt &&
+		ENDPOINT="$IPC_PATH" && requests_of status --porcelain &&
+		test_grep "content=hash" log && ! grep -v "content=hash" log
+	)
+'
+
+test_expect_success 'a pointer is a text whatever the size of its file is' '
+	git init big-asset &&
+	(
+		cd big-asset && echo "*.bin filter=lfs" >.gitattributes &&
+		printf "version https://git-lfs.github.com/spec/v1\\noid sha256:%064d\\nsize 65536\\n" 0 >asset.bin &&
+		git add . && git commit -m asset &&
+		git config core.bigFileThreshold 16k &&
+		ENDPOINT="$IPC_PATH" &&
+		for size in 65536 131072
+		do
+			test-tool genzeros $size >asset.bin &&
+			requests_of diff &&
+			test_grep "^+oid sha256:" out && test_grep ! "^Binary" out &&
+			requests_of diff --numstat && test_grep ! "^-" out ||
+				return 1
+		done
 	)
 '
 

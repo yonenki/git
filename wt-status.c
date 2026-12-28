@@ -643,6 +643,8 @@ static void wt_status_collect_changes_worktree(struct wt_status *s)
 	repo_init_revisions(s->repo, &rev, NULL);
 	setup_revisions(0, NULL, &rev, NULL);
 	rev.diffopt.output_format |= DIFF_FORMAT_CALLBACK;
+	/* wt_status_collect_changed_cb() takes names and modes. */
+	rev.diffopt.textil_callback_reads_no_content = 1;
 	rev.diffopt.flags.dirty_submodules = 1;
 	rev.diffopt.ita_invisible_in_index = 1;
 	if (!s->show_untracked_files)

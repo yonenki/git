@@ -166,7 +166,8 @@ int convert_to_git_filter_fd(struct index_state *istate,
 /*
  * The Textil takeover of the clean conversion of the worktree file `path`,
  * which the controller reads itself: 1 with its pointer in `dst`,
- * CONV_TEXTIL_UNKNOWN, or 0 for a path that is not taken over.
+ * CONV_TEXTIL_UNKNOWN, 0 for a path that is not taken over, or -1 for a file
+ * that cannot be read.
  */
 int textil_ext_convert_file_to_git(struct index_state *istate,
 				   const char *path, struct strbuf *dst,

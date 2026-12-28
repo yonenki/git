@@ -1465,7 +1465,8 @@ const char *get_convert_attr_ascii(struct index_state *istate, const char *path)
 /*
  * The checkin takeover of `path` with the content `src`, or, without one, of
  * `input_path` or `fd`: 1 when it converted, CONV_TEXTIL_UNKNOWN, or 0 when
- * the path is not taken over. Fail-closed unless the caller permits unknown
+ * the path is not taken over; -1 when `input_path`, given without `fd`,
+ * cannot be read. Fail-closed unless the caller permits unknown
  * content for a comparison that cannot affect stored objects.
  */
 static int textil_ext_take_over_checkin(const struct conv_attrs *ca,
@@ -1479,6 +1480,7 @@ static int textil_ext_take_over_checkin(const struct conv_attrs *ca,
 	struct strbuf cc_err = STRBUF_INIT;
 	enum textil_ext_executor_status status;
 	int hash_only = !!(conv_flags & CONV_TEXTIL_HASH_ONLY);
+	int own_fd = -1;
 
 	textil_ext_evaluate_for_checkin(conv_attrs_filter_name(ca), 1, &ext_result);
 	if (!ext_result.matched ||
@@ -1486,6 +1488,12 @@ static int textil_ext_take_over_checkin(const struct conv_attrs *ca,
 	    !textil_ext_identity_conversion(ca))
 		return 0;
 
+	/* A file nobody can read is the caller's error, not the controller's. */
+	if (!src && fd < 0) {
+		own_fd = fd = open(input_path, O_RDONLY);
+		if (fd < 0)
+			return -1;
+	}
 	textil_ext_resolve_worktree_root(&main_wt);
 	if (src)
 		status = textil_ext_checkin_convert_one_to_buf(
@@ -1495,6 +1503,8 @@ static int textil_ext_take_over_checkin(const struct conv_attrs *ca,
 		status = textil_ext_checkin_convert_fd_to_buf(
 			path, fd, input_path, conv_attrs_filter_name(ca),
 			&ext_result, main_wt.buf, hash_only, dst, &cc_err);
+	if (own_fd >= 0)
+		close(own_fd);
 	strbuf_release(&main_wt);
 	if (status != TEXTIL_EXT_EXECUTOR_OK &&
 	    !textil_ext_checkin_may_be_unknown(conv_flags, status))

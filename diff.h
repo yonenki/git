@@ -371,6 +371,9 @@ struct diff_options {
 	 */
 	int skip_resolving_statuses;
 
+	/* format_callback takes names and modes, never content. */
+	unsigned textil_callback_reads_no_content : 1;
+
 	/* Callback which allows tweaking the options in diff_setup_done(). */
 	void (*set_default)(struct diff_options *);
 

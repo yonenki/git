@@ -14,6 +14,7 @@
 #include "gettext.h"
 #include "tempfile.h"
 #include "textil-ext-executor.h"
+#include "textil-ext-policy.h"
 #include "revision.h"
 #include "quote.h"
 #include "diff.h"
@@ -4454,6 +4455,32 @@ static int diff_populate_gitlink(struct diff_filespec *s, int size_only)
 }
 
 /*
+ * Fills `s`, a regular worktree file that is not empty, with the pointer a
+ * Textil takeover gives for it: 1, CONV_TEXTIL_UNKNOWN, -1 for a file that
+ * cannot be read, or 0 when the path is not taken over.
+ */
+static int textil_fill_pointer(struct index_state *istate,
+			       struct diff_filespec *s, int conv_flags)
+{
+	struct strbuf buf = STRBUF_INIT;
+	int converted;
+
+	if (!textil_ext_policy_is_active())
+		return 0;
+	if (s->textil_hash_only)
+		conv_flags |= CONV_TEXTIL_HASH_ONLY;
+	converted = textil_ext_convert_file_to_git(istate, s->path, &buf,
+						   conv_flags);
+	if (converted == 1) {
+		s->data = strbuf_detach(&buf, &s->size);
+		s->should_free = 1;
+		s->textil_pointer = 1;
+	}
+	strbuf_release(&buf);
+	return converted;
+}
+
+/*
  * While doing rename detection and pickaxe operation, we may need to
  * grab the data for the blob (or file) for our own in-core comparison.
  * diff_filespec has data and size fields for this purpose.
@@ -4475,8 +4502,6 @@ int diff_populate_filespec(struct repository *r,
 
 	if (options && options->textil_compare_only)
 		conv_flags |= CONV_TEXTIL_COMPARE_ONLY;
-	if (s->textil_hash_only)
-		conv_flags |= CONV_TEXTIL_HASH_ONLY;
 
 	if (!DIFF_FILE_VALID(s))
 		die("internal error: asking to populate invalid file.");
@@ -4496,7 +4521,7 @@ int diff_populate_filespec(struct repository *r,
 	    reuse_worktree_file(r->index, s->path, &s->oid, 0)) {
 		struct strbuf buf = STRBUF_INIT;
 		struct stat st;
-		int fd, converted;
+		int fd;
 
 		if (lstat(s->path, &st) < 0) {
 		err_empty:
@@ -4530,6 +4555,22 @@ int diff_populate_filespec(struct repository *r,
 			return 0;
 
 		/*
+		 * An asset is as big as its pointer here, whatever its file is,
+		 * and it is not read into memory for that.
+		 */
+		switch (textil_fill_pointer(r->index, s, conv_flags)) {
+		case 0:
+			break;
+		case 1:
+			return 0;
+		case CONV_TEXTIL_UNKNOWN:
+			s->size = 0;
+			return -1;
+		default:
+			goto err_empty;
+		}
+
+		/*
 		 * Note: this check uses xsize_t(st.st_size) that may
 		 * not be the true size of the blob after it goes
 		 * through convert_to_git().  This may not strictly be
@@ -4547,13 +4588,6 @@ int diff_populate_filespec(struct repository *r,
 		fd = open(s->path, O_RDONLY);
 		if (fd < 0)
 			goto err_empty;
-		/* The asset itself is not read into memory for its pointer. */
-		converted = textil_ext_convert_file_to_git(r->index, s->path,
-							   &buf, conv_flags);
-		if (converted) {
-			close(fd);
-			goto converted;
-		}
 #ifdef GIT_WINDOWS_NATIVE
 		/*
 		 * A Windows file mapping prevents editors from truncating the
@@ -4578,9 +4612,8 @@ int diff_populate_filespec(struct repository *r,
 		/*
 		 * Convert from working tree format to canonical git format
 		 */
-		converted = convert_to_git(r->index, s->path, s->data, s->size,
-					   &buf, conv_flags);
-	converted:
+		int converted = convert_to_git(r->index, s->path, s->data, s->size,
+					       &buf, conv_flags);
 		if (converted < 0) {
 			diff_free_filespec_blob(s);
 			s->size = 0;
@@ -4998,6 +5031,20 @@ static void diff_fill_oid_info(struct diff_filespec *one, struct index_state *is
 			}
 			if (lstat(one->path, &st) < 0)
 				die_errno("stat '%s'", one->path);
+			/* The pointer is the blob, and later steps use it too. */
+			if (!one->data && S_ISREG(st.st_mode) && st.st_size &&
+			    textil_fill_pointer(istate, one,
+				flags & INDEX_TEXTIL_COMPARE_ONLY ?
+				CONV_TEXTIL_COMPARE_ONLY : 0) == CONV_TEXTIL_UNKNOWN) {
+				oidclr(&one->oid, the_repository->hash_algo);
+				return;
+			}
+			if (one->data && one->textil_pointer) {
+				hash_object_file(the_repository->hash_algo,
+						 one->data, one->size, OBJ_BLOB,
+						 &one->oid);
+				return;
+			}
 			ret = index_path(istate, &one->oid, one->path, &st, flags);
 			if (ret) {
 				if (ret != INDEX_TEXTIL_UNKNOWN)
@@ -7380,7 +7427,8 @@ static int textil_worktree_size_differs(struct repository *r,
 {
 	struct stat st;
 
-	return !worktree->oid_valid && blob->oid_valid &&
+	return textil_ext_policy_is_active() &&
+		!worktree->oid_valid && blob->oid_valid &&
 		S_ISREG(worktree->mode) && !lstat(worktree->path, &st) &&
 		textil_ext_lfs_size_differs(r->index, worktree->path,
 					    &blob->oid, st.st_size);
@@ -7536,20 +7584,6 @@ void diffcore_std(struct diff_options *options)
 	     options->pickaxe_opts & DIFF_PICKAXE_KINDS_MASK))
 		diff_queued_diff_prefetch(options->repo);
 
-	/*
-	 * A patch can be applied, and a callback can store what it gets: what
-	 * their pointers name has to be stored. Nothing else prints content.
-	 * Decided before the first conversion, whose result the later steps
-	 * reuse.
-	 */
-	if (!(options->output_format & (DIFF_FORMAT_PATCH | DIFF_FORMAT_CALLBACK)))
-		for (int i = 0; i < diff_queued_diff.nr; i++) {
-			struct diff_filepair *p = diff_queued_diff.queue[i];
-
-			p->one->textil_hash_only = 1;
-			p->two->textil_hash_only = 1;
-		}
-
 	/* NOTE please keep the following in sync with diff_tree_combined() */
 	if (options->skip_stat_unmatch)
 		diffcore_skip_stat_unmatch(options);
@@ -7645,6 +7679,24 @@ void compute_diffstat(struct diff_options *options,
 	options->found_changes = !!diffstat->nr;
 }
 
+/*
+ * A patch can be applied, and a callback can store what it gets: what their
+ * pointers name has to be stored. Nothing else prints content. Decided before
+ * the first conversion, whose result the later steps reuse.
+ */
+static void textil_decide_hash_only(const struct diff_options *options,
+				    struct diff_filespec *one,
+				    struct diff_filespec *two)
+{
+	if (!textil_ext_policy_is_active() ||
+	    options->output_format & DIFF_FORMAT_PATCH ||
+	    (options->output_format & DIFF_FORMAT_CALLBACK &&
+	     !options->textil_callback_reads_no_content))
+		return;
+	one->textil_hash_only = 1;
+	two->textil_hash_only = 1;
+}
+
 struct diff_filepair *diff_queue_addremove(struct diff_queue_struct *queue,
 					   struct diff_options *options,
 					   int addremove, unsigned mode,
@@ -7689,6 +7741,7 @@ struct diff_filepair *diff_queue_addremove(struct diff_queue_struct *queue,
 		two->dirty_submodule = dirty_submodule;
 	}
 
+	textil_decide_hash_only(options, one, two);
 	pair = diff_queue(queue, one, two);
 	if (!options->flags.diff_from_contents)
 		options->flags.has_changes = 1;
@@ -7730,6 +7783,7 @@ struct diff_filepair *diff_queue_change(struct diff_queue_struct *queue,
 	fill_filespec(two, new_oid, new_oid_valid, new_mode);
 	one->dirty_submodule = old_dirty_submodule;
 	two->dirty_submodule = new_dirty_submodule;
+	textil_decide_hash_only(options, one, two);
 	p = diff_queue(queue, one, two);
 
 	if (options->flags.diff_from_contents)
