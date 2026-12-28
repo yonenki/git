@@ -38,6 +38,7 @@
 #include "entry.h"
 #include "setup.h"
 #include "symlinks.h"
+#include "textil-ext-executor.h"
 #include "wildmatch.h"
 #include "ws.h"
 
@@ -4546,7 +4547,8 @@ static int add_index_file(struct apply_state *state,
  */
 static int try_create_file(struct apply_state *state, const char *path,
 			   unsigned int mode, const char *buf,
-			   unsigned long size)
+			   unsigned long size,
+			   const struct textil_ext_source *content)
 {
 	int fd, res;
 	struct strbuf nbuf = STRBUF_INIT;
@@ -4567,6 +4569,18 @@ static int try_create_file(struct apply_state *state, const char *path,
 	fd = open(path, O_CREAT | O_EXCL | O_WRONLY, (mode & 0100) ? 0777 : 0666);
 	if (fd < 0)
 		return 1;
+
+	if (content) {
+		res = textil_ext_copy_source_to_fd(content, fd);
+		if (close(fd) < 0 && !res)
+			res = -1;
+		if (res) {
+			error(_("failed to write to '%s'"), path);
+			/* Part of an asset is no file anybody can use. */
+			unlink_or_warn(path);
+		}
+		return res ? -1 : 0;
+	}
 
 	if (convert_to_working_tree(state->repo->index, path, buf, size, &nbuf, NULL)) {
 		size = nbuf.len;
@@ -4597,7 +4611,8 @@ static int create_one_file(struct apply_state *state,
 			   char *path,
 			   unsigned mode,
 			   const char *buf,
-			   unsigned long size)
+			   unsigned long size,
+			   const struct textil_ext_source *content)
 {
 	char *newpath = NULL;
 	int res;
@@ -4632,7 +4647,7 @@ static int create_one_file(struct apply_state *state,
 	if (path_is_beyond_symlink(state, path))
 		return error(_("affected file '%s' is beyond a symbolic link"), path);
 
-	res = try_create_file(state, path, mode, buf, size);
+	res = try_create_file(state, path, mode, buf, size, content);
 	if (res < 0)
 		return -1;
 	if (!res)
@@ -4641,7 +4656,7 @@ static int create_one_file(struct apply_state *state,
 	if (errno == ENOENT) {
 		if (safe_create_leading_directories_no_share(path))
 			return 0;
-		res = try_create_file(state, path, mode, buf, size);
+		res = try_create_file(state, path, mode, buf, size, content);
 		if (res < 0)
 			return -1;
 		if (!res)
@@ -4662,7 +4677,7 @@ static int create_one_file(struct apply_state *state,
 
 		for (;;) {
 			newpath = mkpathdup("%s~%u", path, nr);
-			res = try_create_file(state, newpath, mode, buf, size);
+			res = try_create_file(state, newpath, mode, buf, size, content);
 			if (res < 0)
 				goto out;
 			if (!res) {
@@ -4724,7 +4739,7 @@ static int create_file(struct apply_state *state, struct patch *patch)
 
 	if (!mode)
 		mode = S_IFREG | 0644;
-	if (create_one_file(state, path, mode, buf, size))
+	if (create_one_file(state, path, mode, buf, size, patch->textil_content))
 		return -1;
 
 	if (patch->conflicted_threeway)
@@ -4849,6 +4864,56 @@ error:
 }
 
 /*
+ * The contents of the LFS files Textil writes in the place of their pointers.
+ * They are asked for before the first file is removed: when one cannot be had,
+ * the working tree stays as it was.
+ */
+static int resolve_textil_contents(struct apply_state *state,
+				   struct patch *list,
+				   struct textil_ext_materialize_batch_result *contents)
+{
+	struct textil_ext_takeover_batch batch = {
+		.phase = TEXTIL_EXT_EXEC_PHASE_MATERIALIZE,
+		.operation = "checkout",
+	};
+	struct strbuf worktree = STRBUF_INIT;
+	struct strbuf err = STRBUF_INIT;
+	struct patch **taken = NULL;
+	struct patch *l;
+	int alloc = 0, taken_alloc = 0, res = 0, i;
+
+	for (l = list; l; l = l->next) {
+		if (l->rejected || l->is_delete > 0 ||
+		    (l->new_mode && !S_ISREG(l->new_mode)) ||
+		    !textil_ext_add_materialize_buffer(&batch, &alloc,
+						       state->repo->index,
+						       l->new_name, l->result,
+						       l->resultsize))
+			continue;
+		ALLOC_GROW(taken, batch.nr_items, taken_alloc);
+		taken[batch.nr_items - 1] = l;
+	}
+	if (!batch.nr_items)
+		return 0;
+
+	textil_ext_resolve_worktree_root(&worktree);
+	batch.repo_root = worktree.buf;
+	if (textil_ext_resolve_materialize_batch(&batch, contents, &err) !=
+	    TEXTIL_EXT_EXECUTOR_OK)
+		res = error(_("cannot get the content of the Git LFS files, no file was changed: %s"),
+			    err.buf);
+	else
+		for (i = 0; i < batch.nr_items; i++)
+			taken[i]->textil_content = contents->sources.items[i].util;
+	textil_ext_takeover_batch_release(&batch);
+	free(batch.items);
+	free(taken);
+	strbuf_release(&worktree);
+	strbuf_release(&err);
+	return res;
+}
+
+/*
  * Returns:
  *  -1 if an error happened
  *   0 if the patch applied cleanly
@@ -4860,6 +4925,13 @@ static int write_out_results(struct apply_state *state, struct patch *list)
 	int errs = 0;
 	struct patch *l;
 	struct string_list cpath = STRING_LIST_INIT_DUP;
+	struct textil_ext_materialize_batch_result contents;
+
+	textil_ext_materialize_batch_result_init(&contents);
+	if (!state->cached && resolve_textil_contents(state, list, &contents)) {
+		errs = -1;
+		goto done;
+	}
 
 	for (phase = 0; phase < 2; phase++) {
 		l = list;
@@ -4868,8 +4940,8 @@ static int write_out_results(struct apply_state *state, struct patch *list)
 				errs = 1;
 			else {
 				if (write_out_one_result(state, l, phase)) {
-					string_list_clear(&cpath, 0);
-					return -1;
+					errs = -1;
+					goto done;
 				}
 				if (phase == 1) {
 					if (write_out_one_reject(state, l))
@@ -4892,7 +4964,6 @@ static int write_out_results(struct apply_state *state, struct patch *list)
 			for_each_string_list_item(item, &cpath)
 				fprintf(stderr, "U %s\n", item->string);
 		}
-		string_list_clear(&cpath, 0);
 
 		/*
 		 * rerere relies on the partially merged result being in the working
@@ -4902,6 +4973,9 @@ static int write_out_results(struct apply_state *state, struct patch *list)
 			repo_rerere(state->repo, 0);
 	}
 
+done:
+	string_list_clear(&cpath, 0);
+	textil_ext_materialize_batch_result_release(&contents);
 	return errs;
 }
 

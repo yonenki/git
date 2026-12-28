@@ -148,6 +148,9 @@ struct patch {
 
 	/* three-way fallback result */
 	struct object_id threeway_stage[3];
+
+	/* the content of an LFS file Textil writes instead of result; borrowed */
+	const struct textil_ext_source *textil_content;
 };
 
 int apply_parse_options(int argc, const char **argv,
