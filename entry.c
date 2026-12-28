@@ -739,6 +739,8 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
 
 		if (!changed)
 			return 0;
+		if (state->textil_missing_only)
+			return 0;
 		if (!state->force) {
 			if (!state->quiet)
 				fprintf(stderr,
