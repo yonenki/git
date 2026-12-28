@@ -15,6 +15,7 @@
 #include "copy.h"
 #include "hex.h"
 #include "abspath.h"
+#include "object-file.h"
 #include "odb.h"
 #include "trace.h"
 #include "trace2.h"
@@ -1127,6 +1128,18 @@ static int blob_content_is_lfs_pointer(const char *buf, size_t len,
 	return 1;
 }
 
+static char *pointer_to_hex(const char *pointer, size_t size)
+{
+	char *hex = xmallocz(size * 2);
+	size_t i;
+
+	for (i = 0; i < size; i++) {
+		hex[2 * i] = "0123456789abcdef"[((unsigned char)pointer[i]) >> 4];
+		hex[2 * i + 1] = "0123456789abcdef"[((unsigned char)pointer[i]) & 15];
+	}
+	return hex;
+}
+
 static int blob_oid_is_pointer(
 	const struct object_id *oid,
 	const char *source_prefix,
@@ -1165,15 +1178,8 @@ static int blob_oid_is_pointer(
 	*is_pointer = source_prefix ?
 		starts_with(blob, source_prefix) :
 		blob_content_is_lfs_pointer(blob, size, NULL);
-	if (*is_pointer && pointer_hex) {
-		char *hex = xmalloc(size * 2 + 1);
-		for (size_t i = 0; i < size; i++) {
-			hex[2 * i] = "0123456789abcdef"[((unsigned char *)blob)[i] >> 4];
-			hex[2 * i + 1] = "0123456789abcdef"[((unsigned char *)blob)[i] & 15];
-		}
-		hex[2 * size] = '\0';
-		*pointer_hex = hex;
-	}
+	if (*is_pointer && pointer_hex)
+		*pointer_hex = pointer_to_hex(blob, size);
 	free(blob);
 	return 0;
 }
@@ -1841,6 +1847,47 @@ cleanup:
 	textil_ext_takeover_batch_release(&batch);
 	textil_ext_materialize_batch_result_release(&result);
 	return ret;
+}
+
+int textil_ext_add_materialize_buffer(
+	struct textil_ext_takeover_batch *batch,
+	int *alloc,
+	struct index_state *istate,
+	const char *path,
+	const char *buf,
+	size_t size)
+{
+	struct conv_attrs ca;
+	struct textil_ext_eval_result eval_result;
+	struct textil_ext_takeover_item *item;
+	struct object_id oid;
+	const char *attr_filter;
+
+	if (size > TEXTIL_EXT_MAX_POINTER_BLOB_SIZE ||
+	    !blob_content_is_lfs_pointer(buf, size, NULL))
+		return 0;
+	convert_attrs(istate, &ca, path);
+	attr_filter = conv_attrs_filter_name(&ca);
+	textil_ext_evaluate_for_checkout(attr_filter, 1, &eval_result);
+	if (!eval_result.matched ||
+	    eval_result.action != TEXTIL_ACTION_TAKEOVER ||
+	    !textil_ext_identity_conversion(&ca))
+		return 0;
+
+	hash_object_file(the_repository->hash_algo, buf, size, OBJ_BLOB, &oid);
+	ALLOC_GROW(batch->items, batch->nr_items + 1, *alloc);
+	item = &batch->items[batch->nr_items++];
+	memset(item, 0, sizeof(*item));
+	item->path = xstrdup(path);
+	item->rule_id = eval_result.rule_id;
+	item->attr_filter = xstrdup_or_null(attr_filter);
+	item->blob_oid = xstrdup(oid_to_hex(&oid));
+	item->pointer_hex = pointer_to_hex(buf, size);
+	item->is_regular_file = 1;
+	item->strict = eval_result.strict;
+	item->capabilities = eval_result.capabilities;
+	item->nr_capabilities = eval_result.nr_capabilities;
+	return 1;
 }
 
 /* --- Checkin convert executor ------------------------------------------- */

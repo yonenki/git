@@ -264,6 +264,22 @@ int textil_ext_materialize_one_to_fd(
 	struct strbuf *err);
 
 /*
+ * For a writer of worktree files that is no checkout (`git apply`): when buf,
+ * the canonical content of path, is an LFS pointer whose checkout Textil takes
+ * over, append an item for the content it names to a materialize batch and
+ * return 1. Otherwise the caller converts and writes buf itself: return 0.
+ * The pointer goes with the item, so its blob need not be in the object
+ * database.
+ */
+int textil_ext_add_materialize_buffer(
+	struct textil_ext_takeover_batch *batch,
+	int *alloc,
+	struct index_state *istate,
+	const char *path,
+	const char *buf,
+	size_t size);
+
+/*
  * Execute a checkin_convert takeover batch and return validated hex pointers.
  *
  * The backend reads the input file (item->input_path) and returns exact
