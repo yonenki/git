@@ -1462,6 +1462,59 @@ const char *get_convert_attr_ascii(struct index_state *istate, const char *path)
 	return "";
 }
 
+/*
+ * The checkin takeover of `path` with the content `src`, or, without one, of
+ * `input_path` or `fd`: 1 when it converted, CONV_TEXTIL_UNKNOWN, or 0 when
+ * the path is not taken over. Fail-closed unless the caller permits unknown
+ * content for a comparison that cannot affect stored objects.
+ */
+static int textil_ext_take_over_checkin(const struct conv_attrs *ca,
+					const char *path,
+					const char *src, size_t len,
+					int fd, const char *input_path,
+					struct strbuf *dst, int conv_flags)
+{
+	struct textil_ext_eval_result ext_result;
+	struct strbuf main_wt = STRBUF_INIT;
+	struct strbuf cc_err = STRBUF_INIT;
+	enum textil_ext_executor_status status;
+	int hash_only = !!(conv_flags & CONV_TEXTIL_HASH_ONLY);
+
+	textil_ext_evaluate_for_checkin(conv_attrs_filter_name(ca), 1, &ext_result);
+	if (!ext_result.matched ||
+	    ext_result.action != TEXTIL_ACTION_TAKEOVER ||
+	    !textil_ext_identity_conversion(ca))
+		return 0;
+
+	textil_ext_resolve_worktree_root(&main_wt);
+	if (src)
+		status = textil_ext_checkin_convert_one_to_buf(
+			path, src, len, conv_attrs_filter_name(ca),
+			&ext_result, main_wt.buf, hash_only, dst, &cc_err);
+	else
+		status = textil_ext_checkin_convert_fd_to_buf(
+			path, fd, input_path, conv_attrs_filter_name(ca),
+			&ext_result, main_wt.buf, hash_only, dst, &cc_err);
+	strbuf_release(&main_wt);
+	if (status != TEXTIL_EXT_EXECUTOR_OK &&
+	    !textil_ext_checkin_may_be_unknown(conv_flags, status))
+		die(_("textil-ext: checkin_convert failed for '%s': %s"),
+		    path, cc_err.buf);
+	strbuf_release(&cc_err);
+	return status == TEXTIL_EXT_EXECUTOR_OK ? 1 : CONV_TEXTIL_UNKNOWN;
+}
+
+int textil_ext_convert_file_to_git(struct index_state *istate,
+				   const char *path, struct strbuf *dst,
+				   int conv_flags)
+{
+	struct conv_attrs ca;
+
+	convert_attrs(istate, &ca, path);
+	return textil_ext_take_over_checkin(&ca, path, NULL, 0, -1, path, dst,
+					    conv_flags);
+}
+
 int convert_to_git(struct index_state *istate,
 		   const char *path, const char *src, size_t len,
 		   struct strbuf *dst, int conv_flags)
@@ -1493,27 +1546,10 @@ int convert_to_git(struct index_state *istate,
 			return 1;
 	}
 	if (src && dst) {
-		struct textil_ext_eval_result ext_result;
-		textil_ext_evaluate_for_checkin(
-			conv_attrs_filter_name(&ca), 1, &ext_result);
-		if (ext_result.matched &&
-		    ext_result.action == TEXTIL_ACTION_TAKEOVER &&
-		    textil_ext_identity_conversion(&ca)) {
-			struct strbuf main_wt = STRBUF_INIT;
-			struct strbuf cc_err = STRBUF_INIT;
-			enum textil_ext_executor_status status;
-			textil_ext_resolve_worktree_root(&main_wt);
-			status = textil_ext_checkin_convert_one_to_buf(
-				path, src, len, conv_attrs_filter_name(&ca),
-				&ext_result, main_wt.buf, dst, &cc_err);
-			strbuf_release(&main_wt);
-			if (status != TEXTIL_EXT_EXECUTOR_OK &&
-			    !textil_ext_checkin_may_be_unknown(conv_flags, status))
-				die(_("textil-ext: checkin_convert failed for '%s': %s"),
-				    path, cc_err.buf);
-			strbuf_release(&cc_err);
-			return status == TEXTIL_EXT_EXECUTOR_OK ? 1 : CONV_TEXTIL_UNKNOWN;
-		}
+		ret = textil_ext_take_over_checkin(&ca, path, src, len, -1,
+						   NULL, dst, conv_flags);
+		if (ret)
+			return ret;
 	}
 
 	ret |= apply_filter(path, src, len, -1, dst, ca.drv, CAP_CLEAN, NULL, NULL);
@@ -1548,38 +1584,12 @@ int convert_to_git_filter_fd(struct index_state *istate,
 	struct conv_attrs ca;
 	convert_attrs(istate, &ca, path);
 
-	/*
-	 * Textil ext checkin takeover (fd path).
-	 *
-	 * Precondition: this function is never called as a probe —
-	 * dst is always non-NULL and fd is a valid descriptor, so we
-	 * unconditionally attempt takeover evaluation.
-	 *
-	 * Matches the src && dst gate in convert_to_git() but here
-	 * the equivalent is "always true" since fd implies real data.
-	 */
-	{
-		struct textil_ext_eval_result ext_result;
-		textil_ext_evaluate_for_checkin(
-			conv_attrs_filter_name(&ca), 1, &ext_result);
-		if (ext_result.matched &&
-		    ext_result.action == TEXTIL_ACTION_TAKEOVER &&
-		    textil_ext_identity_conversion(&ca)) {
-			struct strbuf main_wt = STRBUF_INIT;
-			struct strbuf cc_err = STRBUF_INIT;
-			enum textil_ext_executor_status status;
-			textil_ext_resolve_worktree_root(&main_wt);
-			status = textil_ext_checkin_convert_fd_to_buf(
-				path, fd, input_path, conv_attrs_filter_name(&ca),
-				&ext_result, main_wt.buf, dst, &cc_err);
-			strbuf_release(&main_wt);
-			if (status != TEXTIL_EXT_EXECUTOR_OK &&
-			    !textil_ext_checkin_may_be_unknown(conv_flags, status))
-				die(_("textil-ext: checkin_convert failed for '%s': %s"),
-				    path, cc_err.buf);
-			strbuf_release(&cc_err);
-			return status == TEXTIL_EXT_EXECUTOR_OK ? 0 : CONV_TEXTIL_UNKNOWN;
-		}
+	switch (textil_ext_take_over_checkin(&ca, path, NULL, 0, fd, input_path,
+					     dst, conv_flags)) {
+	case 1:
+		return 0;
+	case CONV_TEXTIL_UNKNOWN:
+		return CONV_TEXTIL_UNKNOWN;
 	}
 
 	assert(ca.drv);

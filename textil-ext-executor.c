@@ -357,6 +357,9 @@ static int build_batch_header(
 	if (batch->phase == TEXTIL_EXT_EXEC_PHASE_CHECKIN_CONVERT &&
 	    batch->deferred_durability)
 		packet_buf_write(out, "durability=deferred\n");
+	if (batch->phase == TEXTIL_EXT_EXEC_PHASE_CHECKIN_CONVERT &&
+	    batch->hash_only)
+		packet_buf_write(out, "content=hash\n");
 	if (batch->phase == TEXTIL_EXT_EXEC_PHASE_CHECKOUT_FILE) {
 		packet_buf_write(out, "output_process=%lu\n", batch->output_process);
 		packet_buf_write(out, "output_handle=%"PRIu64"\n", batch->output_handle);
@@ -2071,7 +2074,8 @@ static enum textil_ext_executor_status run_single_checkin(struct textil_ext_take
 	batch->repo_root = repo_root;
 	batch->items = item;
 	batch->nr_items = 1;
-	batch->deferred_durability = checkin_durability_deferred();
+	/* A conversion that stores nothing has nothing to fence. */
+	batch->deferred_durability = !batch->hash_only && checkin_durability_deferred();
 
 	st = textil_ext_execute_checkin_convert_batch(batch, &pointers,
 						      &fence_oids, err);
@@ -2113,6 +2117,7 @@ enum textil_ext_executor_status textil_ext_checkin_convert_one_to_buf(
 	const char *attr_filter,
 	const struct textil_ext_eval_result *eval_result,
 	const char *repo_root,
+	int hash_only,
 	struct strbuf *dst,
 	struct strbuf *err)
 {
@@ -2124,6 +2129,7 @@ enum textil_ext_executor_status textil_ext_checkin_convert_one_to_buf(
 
 	memset(&batch, 0, sizeof(batch));
 	memset(&item, 0, sizeof(item));
+	batch.hash_only = hash_only;
 
 	/* Write working tree content to a temp file for backend input.
 	 * Use the resolved gitdir (works for linked worktrees where
@@ -2176,6 +2182,7 @@ enum textil_ext_executor_status textil_ext_checkin_convert_fd_to_buf(
 	const char *attr_filter,
 	const struct textil_ext_eval_result *eval_result,
 	const char *repo_root,
+	int hash_only,
 	struct strbuf *dst,
 	struct strbuf *err)
 {
@@ -2188,6 +2195,7 @@ enum textil_ext_executor_status textil_ext_checkin_convert_fd_to_buf(
 
 	memset(&batch, 0, sizeof(batch));
 	memset(&item, 0, sizeof(item));
+	batch.hash_only = hash_only;
 
 	/* index_path() names the exact file backing input_fd. The backend can
 	 * stream that file directly instead of duplicating large assets in the

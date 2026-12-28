@@ -662,7 +662,8 @@ static void build_error_reply(struct strbuf *out, const char *message)
  * Deferred-durability controller double. A checkin reply carries one
  * pointer src_path per item and, when the request is deferred, a
  * fence_oid derived from the item path. Every request is appended to the
- * trace log as "<command> deferred=<0|1> items=<n>".
+ * trace log as "<command> deferred=<0|1> items=<n>", with " content=hash"
+ * when it asks for the pointer alone.
  */
 static const char checkin_pointer[] =
 	"version https://git-lfs.github.com/spec/v1\n"
@@ -690,7 +691,7 @@ static int reply_checkin_deferred(const char *request, size_t request_len,
 				  struct strbuf *reply, int fence_fails)
 {
 	size_t pos = 0;
-	int in_header = 1, deferred = 0, fence = 0, nr_items = 0;
+	int in_header = 1, deferred = 0, fence = 0, hash = 0, nr_items = 0;
 	struct string_list paths = STRING_LIST_INIT_DUP;
 	size_t i;
 
@@ -712,6 +713,9 @@ static int reply_checkin_deferred(const char *request, size_t request_len,
 			if (kv_matches(key, key_len, "durability") &&
 			    val_equals(val, val_len, "deferred"))
 				deferred = 1;
+			else if (kv_matches(key, key_len, "content") &&
+				 val_equals(val, val_len, "hash"))
+				hash = 1;
 			else if (kv_matches(key, key_len, "command") &&
 				 val_equals(val, val_len, "durability_fence"))
 				fence = 1;
@@ -723,8 +727,9 @@ static int reply_checkin_deferred(const char *request, size_t request_len,
 	if (server_args.trace_log_path) {
 		FILE *fp = fopen(server_args.trace_log_path, "a");
 		if (fp) {
-			fprintf(fp, "%s deferred=%d items=%d\n",
-				fence ? "fence" : "checkin", deferred, nr_items);
+			fprintf(fp, "%s deferred=%d items=%d%s\n",
+				fence ? "fence" : "checkin", deferred, nr_items,
+				hash ? " content=hash" : "");
 			fclose(fp);
 		}
 	}

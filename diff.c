@@ -13,6 +13,7 @@
 #include "environment.h"
 #include "gettext.h"
 #include "tempfile.h"
+#include "textil-ext-executor.h"
 #include "revision.h"
 #include "quote.h"
 #include "diff.h"
@@ -4474,6 +4475,8 @@ int diff_populate_filespec(struct repository *r,
 
 	if (options && options->textil_compare_only)
 		conv_flags |= CONV_TEXTIL_COMPARE_ONLY;
+	if (s->textil_hash_only)
+		conv_flags |= CONV_TEXTIL_HASH_ONLY;
 
 	if (!DIFF_FILE_VALID(s))
 		die("internal error: asking to populate invalid file.");
@@ -4493,7 +4496,7 @@ int diff_populate_filespec(struct repository *r,
 	    reuse_worktree_file(r->index, s->path, &s->oid, 0)) {
 		struct strbuf buf = STRBUF_INIT;
 		struct stat st;
-		int fd;
+		int fd, converted;
 
 		if (lstat(s->path, &st) < 0) {
 		err_empty:
@@ -4544,6 +4547,13 @@ int diff_populate_filespec(struct repository *r,
 		fd = open(s->path, O_RDONLY);
 		if (fd < 0)
 			goto err_empty;
+		/* The asset itself is not read into memory for its pointer. */
+		converted = textil_ext_convert_file_to_git(r->index, s->path,
+							   &buf, conv_flags);
+		if (converted) {
+			close(fd);
+			goto converted;
+		}
 #ifdef GIT_WINDOWS_NATIVE
 		/*
 		 * A Windows file mapping prevents editors from truncating the
@@ -4568,8 +4578,9 @@ int diff_populate_filespec(struct repository *r,
 		/*
 		 * Convert from working tree format to canonical git format
 		 */
-		int converted = convert_to_git(r->index, s->path, s->data, s->size,
-					       &buf, conv_flags);
+		converted = convert_to_git(r->index, s->path, s->data, s->size,
+					   &buf, conv_flags);
+	converted:
 		if (converted < 0) {
 			diff_free_filespec_blob(s);
 			s->size = 0;
@@ -7359,6 +7370,22 @@ static int diff_filespec_is_identical(struct repository *r,
 	return !memcmp(one->data, two->data, one->size);
 }
 
+/*
+ * Whether the size of the worktree file alone tells that it is not the LFS
+ * asset the blob names, as ce_compare_data() decides it.
+ */
+static int textil_worktree_size_differs(struct repository *r,
+					const struct diff_filespec *worktree,
+					const struct diff_filespec *blob)
+{
+	struct stat st;
+
+	return !worktree->oid_valid && blob->oid_valid &&
+		S_ISREG(worktree->mode) && !lstat(worktree->path, &st) &&
+		textil_ext_lfs_size_differs(r->index, worktree->path,
+					    &blob->oid, st.st_size);
+}
+
 static int diff_filespec_check_stat_unmatch(struct repository *r,
 					    struct diff_filepair *p)
 {
@@ -7391,6 +7418,8 @@ static int diff_filespec_check_stat_unmatch(struct repository *r,
 	    !DIFF_FILE_VALID(p->two) ||
 	    (p->one->oid_valid && p->two->oid_valid) ||
 	    (p->one->mode != p->two->mode) ||
+	    textil_worktree_size_differs(r, p->one, p->two) ||
+	    textil_worktree_size_differs(r, p->two, p->one) ||
 	    diff_populate_filespec(r, p->one, &dpf_options) ||
 	    diff_populate_filespec(r, p->two, &dpf_options) ||
 	    (p->one->size != p->two->size) ||
@@ -7506,6 +7535,20 @@ void diffcore_std(struct diff_options *options)
 	    (options->output_format & output_formats_to_prefetch ||
 	     options->pickaxe_opts & DIFF_PICKAXE_KINDS_MASK))
 		diff_queued_diff_prefetch(options->repo);
+
+	/*
+	 * A patch can be applied, and a callback can store what it gets: what
+	 * their pointers name has to be stored. Nothing else prints content.
+	 * Decided before the first conversion, whose result the later steps
+	 * reuse.
+	 */
+	if (!(options->output_format & (DIFF_FORMAT_PATCH | DIFF_FORMAT_CALLBACK)))
+		for (int i = 0; i < diff_queued_diff.nr; i++) {
+			struct diff_filepair *p = diff_queued_diff.queue[i];
+
+			p->one->textil_hash_only = 1;
+			p->two->textil_hash_only = 1;
+		}
 
 	/* NOTE please keep the following in sync with diff_tree_combined() */
 	if (options->skip_stat_unmatch)

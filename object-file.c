@@ -37,7 +37,7 @@
 static int get_conv_flags(unsigned flags)
 {
 	int conv_flags = flags & INDEX_TEXTIL_COMPARE_ONLY ?
-		CONV_TEXTIL_COMPARE_ONLY : 0;
+		CONV_TEXTIL_COMPARE_ONLY | CONV_TEXTIL_HASH_ONLY : 0;
 
 	if (flags & INDEX_RENORMALIZE)
 		return conv_flags | CONV_EOL_RENORMALIZE;

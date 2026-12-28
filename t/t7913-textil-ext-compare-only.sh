@@ -425,4 +425,77 @@ test_expect_success 'closed dry-run and notes resolution; replace path=NULL rema
 	)
 '
 
+# Runs git with a server that logs what each conversion asks for, into log.
+requests_of () {
+	stop_server && rm -f "$TRASH_DIRECTORY/log" &&
+	test-tool textil-ext-executor-server start-daemon --name="$IPC_PATH" \
+		--reply-mode=checkin-deferred --trace-log="$TRASH_DIRECTORY/log" &&
+	{ ext_git "$@" >out 2>err || test $? -lt 3; } &&
+	stop_server && touch "$TRASH_DIRECTORY/log" && cp "$TRASH_DIRECTORY/log" log
+}
+
+# The reply to these is compared or summarized. Nobody can put it back.
+for command in "status --porcelain" "diff --raw" "diff --name-only" \
+	"diff --name-status" "diff --stat" "diff --numstat" "diff --shortstat" \
+	"diff --dirstat" "diff --summary" "diff --check" "diff --quiet" \
+	"diff HEAD --stat" "update-index --refresh"
+do
+	test_expect_success "$command asks for the hash alone" '
+		prepare_repo "hash-$test_count" &&
+		(
+			cd "hash-$test_count" && printf "ONE\ntwo\nthree\n" >file.txt &&
+			ENDPOINT="$IPC_PATH" && requests_of $command &&
+			echo "checkin deferred=0 items=1 content=hash" >expect &&
+			sort -u log >actual && test_cmp expect actual
+		)
+	'
+done
+
+test_expect_success 'plumbing that prints raw entries converts nothing' '
+	prepare_repo raw-entries &&
+	(
+		cd raw-entries && printf "ONE\ntwo\nthree\n" >file.txt &&
+		ENDPOINT="$IPC_PATH" &&
+		requests_of diff-files && test_must_be_empty log &&
+		requests_of diff-index HEAD && test_must_be_empty log
+	)
+'
+
+# A patch can be applied: what its pointers name has to be there.
+for command in "diff" "diff --patch --stat" "diff HEAD" "diff-files -p" \
+	"diff-index -p HEAD" "add file.txt" "hash-object file.txt"
+do
+	test_expect_success "$command asks for the content to be stored" '
+		prepare_repo "store-$test_count" &&
+		(
+			cd "store-$test_count" && printf "ONE\ntwo\nthree\n" >file.txt &&
+			ENDPOINT="$IPC_PATH" && requests_of $command &&
+			grep -v "content=hash" log
+		)
+	'
+done
+
+test_expect_success 'add -p and stash -p ask for the content to be stored' '
+	prepare_repo store-interactive &&
+	(
+		cd store-interactive && printf "ONE\ntwo\nthree\n" >file.txt &&
+		ENDPOINT="$IPC_PATH" && echo q >answers &&
+		requests_of add -p <answers && grep -v "content=hash" log &&
+		requests_of stash -p <answers && grep -v "content=hash" log
+	)
+'
+
+test_expect_success 'an asset of another size is known to differ without reading it' '
+	git init other-size &&
+	(
+		cd other-size && echo "*.bin filter=lfs" >.gitattributes &&
+		printf "version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 4096\n" 0 >asset.bin &&
+		git add . && git commit -m asset &&
+		test-tool genzeros 65536 >asset.bin &&
+		ENDPOINT="$IPC_PATH" && requests_of diff --name-only &&
+		echo asset.bin >expect && test_cmp expect out &&
+		test_must_be_empty log
+	)
+'
+
 test_done
