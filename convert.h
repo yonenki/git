@@ -17,6 +17,11 @@ struct strbuf;
 #define CONV_WRITE_OBJECT     (1<<4) /* Content is written to the index */
 /* Unknown takeover content may only be used to report changed/no display. */
 #define CONV_TEXTIL_COMPARE_ONLY (1<<5)
+/*
+ * The converted content is only compared or summarized and cannot be put
+ * back by anybody: a Textil takeover does not store what its pointer names.
+ */
+#define CONV_TEXTIL_HASH_ONLY (1<<6)
 /* Not an ordinary conversion error: the permitted comparison is unknown. */
 #define CONV_TEXTIL_UNKNOWN (-2)
 
@@ -158,6 +163,15 @@ int convert_to_git_filter_fd(struct index_state *istate,
 			      const char *path, int fd,
 			      struct strbuf *dst,
 			      int conv_flags, const char *input_path);
+/*
+ * The Textil takeover of the clean conversion of the worktree file `path`,
+ * which the controller reads itself: 1 with its pointer in `dst`,
+ * CONV_TEXTIL_UNKNOWN, 0 for a path that is not taken over, or -1 for a file
+ * that cannot be read.
+ */
+int textil_ext_convert_file_to_git(struct index_state *istate,
+				   const char *path, struct strbuf *dst,
+				   int conv_flags);
 int would_convert_to_git_filter_fd(struct index_state *istate,
 				   const char *path);
 

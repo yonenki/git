@@ -70,6 +70,10 @@ struct diff_filespec {
 #define DIRTY_SUBMODULE_MODIFIED  2
 	unsigned is_stdin : 1;
 	unsigned has_more_entries : 1; /* only appear in combined diff */
+	/* nothing prints the content: a Textil takeover only hashes it */
+	unsigned textil_hash_only : 1;
+	/* data is the pointer of a Textil takeover, exactly the blob */
+	unsigned textil_pointer : 1;
 	/* data should be considered "binary"; -1 means "don't know yet" */
 	signed int is_binary : 2;
 	struct userdiff_driver *driver;

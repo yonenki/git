@@ -22,6 +22,7 @@ struct checkout {
 	unsigned force:1,
 		 quiet:1,
 		 not_new:1,
+		 textil_missing_only:1,
 		 clone:1,
 		 refresh_cache:1,
 		 /*

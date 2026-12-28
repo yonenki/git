@@ -1006,6 +1006,7 @@ integration_tests = [
   't7920-textil-ext-size-change.sh',
   't7923-textil-onbranch-reftable.sh',
   't7924-textil-ext-apply.sh',
+  't7925-textil-ext-missing-only.sh',
   't8001-annotate.sh',
   't8002-blame.sh',
   't8003-blame-corner-cases.sh',

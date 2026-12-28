@@ -220,7 +220,7 @@ int cmd_checkout_index(int argc,
 	int all = 0;
 	int read_from_stdin = 0;
 	int prefix_length;
-	int force = 0, quiet = 0, not_new = 0;
+	int force = 0, quiet = 0, not_new = 0, missing_only = 0;
 	int index_opt = 0;
 	int err = 0;
 	int pc_workers, pc_threshold;
@@ -234,6 +234,8 @@ int cmd_checkout_index(int argc,
 			N_("no warning for existing files and files not in index")),
 		OPT_BOOL('n', "no-create", &not_new,
 			N_("don't checkout new files")),
+		OPT_HIDDEN_BOOL(0, "textil-missing-only", &missing_only,
+			N_("leave existing files as they are, without an error")),
 		OPT_BOOL('u', "index", &index_opt,
 			 N_("update stat information in the index file")),
 		OPT_BOOL('z', NULL, &nul_term_line,
@@ -269,6 +271,7 @@ int cmd_checkout_index(int argc,
 	state.force = force;
 	state.quiet = quiet;
 	state.not_new = not_new;
+	state.textil_missing_only = missing_only;
 
 	if (!state.base_dir)
 		state.base_dir = "";

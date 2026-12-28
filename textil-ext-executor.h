@@ -104,6 +104,8 @@ struct textil_ext_takeover_batch {
 	 * commits, i.e. before Git can reference the returned pointers.
 	 */
 	int deferred_durability;
+	/* checkin_convert only: compute the pointers, store nothing. */
+	int hash_only;
 	uint64_t output_handle;     /* CHECKOUT_FILE only; exact Git-owned output */
 	unsigned long output_process;
 	struct textil_ext_output_index output_index; /* CHECKOUT_FILE only */
@@ -319,6 +321,7 @@ enum textil_ext_executor_status textil_ext_checkin_convert_one_to_buf(
 	const char *attr_filter,
 	const struct textil_ext_eval_result *eval_result,
 	const char *repo_root,
+	int hash_only,
 	struct strbuf *dst,
 	struct strbuf *err);
 
@@ -339,6 +342,7 @@ enum textil_ext_executor_status textil_ext_checkin_convert_fd_to_buf(
 	const char *attr_filter,
 	const struct textil_ext_eval_result *eval_result,
 	const char *repo_root,
+	int hash_only,
 	struct strbuf *dst,
 	struct strbuf *err);
 
