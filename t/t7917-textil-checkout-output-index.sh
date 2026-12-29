@@ -141,6 +141,31 @@ test_expect_success 'parallel switch records its outputs and the replaced mtime'
 	)
 '
 
+test_expect_success 'placeholder checkout reuses the preflight pointer' '
+	(
+		cd repo &&
+		size=$(git cat-file -s second:dir/a.bin) &&
+		git cat-file blob second:dir/a.bin |
+			perl -0777 -ne "print unpack(\"H*\", \$_)" >hex &&
+		for workers in 1 2
+		do
+			trace="$TRASH_DIRECTORY/switch-$workers.trace" &&
+			GIT_TRACE2_EVENT="$trace" GIT_TRACE2_EVENT_NESTING=10 \
+			GIT_TEST_CHECKOUT_WORKERS=$workers \
+				placeholder_git switch second &&
+			grep "\"name\":\"checkout_blob_reads\"" "$trace" >reads &&
+			test_line_count = 1 reads &&
+			grep "\"count\":1}" reads &&
+			grep "\"name\":\"checkout_blob_bytes\",\"count\":$size}" "$trace" &&
+			grep "> pointer_hex=$(cat hex)\$" "$PACKETS" >sent &&
+			test_line_count = 2 sent &&
+			expect_output_index recorded &&
+			test_must_be_empty dir/a.bin &&
+			git checkout -q -f main || exit 1
+		done
+	)
+'
+
 test_expect_success 'a new path has no replaced mtime' '
 	(
 		cd repo &&

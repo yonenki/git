@@ -481,6 +481,11 @@ static int check_updates(struct unpack_trees_options *o,
 	int errs = 0;
 	struct progress *progress;
 	struct checkout state = CHECKOUT_INIT;
+	struct textil_ext_checkout_wave wave = {
+		.sources = STRMAP_INIT,
+		.placeholders = STRMAP_INIT,
+	};
+	struct strbuf main_wt = STRBUF_INIT;
 	int i, pc_workers, pc_threshold;
 	struct repository *repo = unpack_repo(istate, o);
 
@@ -525,7 +530,6 @@ static int check_updates(struct unpack_trees_options *o,
 	if (textil_ext_policy_is_active()) {
 		struct textil_ext_takeover_batch pf_batch = {0};
 		struct strbuf pf_err = STRBUF_INIT;
-		struct strbuf main_wt = STRBUF_INIT;
 		enum textil_ext_executor_status pf_status =
 			TEXTIL_EXT_EXECUTOR_OK;
 
@@ -550,32 +554,17 @@ static int check_updates(struct unpack_trees_options *o,
 				struct cache_entry *ce = item->checkout_entry;
 				ce->ce_flags |= CE_SKIP_WORKTREE;
 				ce->ce_flags &= ~CE_UPDATE;
+				ce->textil_lfs_classified = 0;
 			}
 		}
 
-		/*
-		 * Batch-first materialize: pre-resolve ALL src_paths in one
-		 * IPC roundtrip before the per-file checkout loop in entry.c.
-		 * entry.c looks up pre-resolved paths from this cache.
-		 */
-		if (pf_batch.nr_items > 0) {
-			struct textil_ext_takeover_batch mat_batch = {0};
-			struct strbuf mat_err = STRBUF_INIT;
-			textil_ext_collect_materialize_takeover_batch(
-				istate, "checkout", main_wt.buf, &mat_batch);
-			if (mat_batch.nr_items > 0 &&
-			    textil_ext_preresolve_materialize_cache(
-				    &mat_batch, &mat_err))
-				die("textil-ext: materialize pre-resolution failed: %s",
-				    mat_err.buf);
-			textil_ext_takeover_batch_release(&mat_batch);
-			free(mat_batch.items);
-			strbuf_release(&mat_err);
-		}
-
+		/* An empty batch can still have classified ordinary blobs. */
+		if (textil_ext_prepare_checkout_wave(&wave, &pf_batch, &pf_err))
+			die("textil-ext: materialize pre-resolution failed: %s",
+			    pf_err.buf);
+		state.textil_wave = &wave;
 		textil_ext_takeover_batch_release(&pf_batch);
 		free(pf_batch.items);
-		strbuf_release(&main_wt);
 		strbuf_release(&pf_err);
 	}
 
@@ -639,12 +628,13 @@ static int check_updates(struct unpack_trees_options *o,
 			if (S_ISREG(ce->ce_mode) && !ce_uptodate(ce))
 				ce->ce_flags &= ~CE_SKIP_WORKTREE;
 			ce->ce_flags &= ~CE_UPDATE;
+			ce->textil_lfs_classified = 0;
 		}
 	}
 	git_attr_set_direction(GIT_ATTR_CHECKIN);
 
-	/* checkout wave 完了後にキャッシュを解放する */
-	textil_ext_materialize_cache_clear();
+	textil_ext_clear_checkout_wave(&wave);
+	strbuf_release(&main_wt);
 
 	if (o->clone)
 		report_collided_checkout(istate);

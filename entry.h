@@ -18,6 +18,7 @@ struct checkout {
 	 * textil_checkout_replaced_mtime()).
 	 */
 	struct index_state *textil_previous_index;
+	struct textil_ext_checkout_wave *textil_wave;
 	struct checkout_metadata meta;
 	unsigned force:1,
 		 quiet:1,

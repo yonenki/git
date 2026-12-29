@@ -560,6 +560,11 @@ enum trace2_counter_id {
 	TRACE2_COUNTER_ID_FSYNC_WRITEOUT_ONLY,
 	TRACE2_COUNTER_ID_FSYNC_HARDWARE_FLUSH,
 
+	/* ODB work for pointer classification, not for writing checkout output. */
+	TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_BLOB_READS,
+	TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_BLOB_BYTES,
+	TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_SKIPPED_BLOB_BYTES,
+
 	/* Add additional counter definitions before here. */
 	TRACE2_NUMBER_OF_COUNTERS
 };

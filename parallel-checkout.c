@@ -193,35 +193,6 @@ static void advance_progress_meter(void)
 	}
 }
 
-struct pc_takeover_candidate {
-	size_t item_id;
-	struct textil_ext_eval_result eval_result;
-};
-
-static int pc_item_is_takeover_candidate(struct parallel_checkout_item *pc_item,
-					 struct textil_ext_eval_result *ext_result)
-{
-	struct strbuf pointer_err = STRBUF_INIT;
-	int is_pointer = 0;
-
-	textil_ext_evaluate_for_checkout(
-		conv_attrs_filter_name(&pc_item->ca), 1, ext_result);
-	if (!ext_result->matched ||
-	    ext_result->action != TEXTIL_ACTION_TAKEOVER ||
-	    !textil_ext_identity_conversion(&pc_item->ca))
-		return 0;
-	/* The wave admitted every cached (path, blob OID) as an LFS pointer. */
-	if (textil_ext_materialize_cache_lookup(pc_item->ce->name,
-						oid_to_hex(&pc_item->ce->oid)))
-		return 1;
-
-	if (textil_ext_blob_oid_is_lfs_pointer(&pc_item->ce->oid, &is_pointer,
-					       &pointer_err))
-		die("%s", pointer_err.buf);
-	strbuf_release(&pointer_err);
-	return is_pointer;
-}
-
 static int handle_results(struct checkout *state)
 {
 	int ret = 0;
@@ -359,9 +330,9 @@ static int write_pc_item_to_fd(struct parallel_checkout_item *pc_item, int fd,
 	return 0;
 }
 
-static void write_pc_takeover(struct parallel_checkout_item *pc_item,
-			     struct checkout *state,
-			     const struct textil_ext_eval_result *eval)
+static void write_pc_takeover(
+	struct parallel_checkout_item *pc_item, struct checkout *state,
+	const struct textil_ext_checkout_candidate *candidate)
 {
 	unsigned int mode = (pc_item->ce->ce_mode & 0100) ? 0777 : 0666;
 	int fd = -1, result;
@@ -373,11 +344,8 @@ static void write_pc_takeover(struct parallel_checkout_item *pc_item,
 		.recorded = state->textil_records_index,
 	};
 	/* An eager wave item is an ordinary Git output (see write_entry). */
-	const struct textil_ext_source *source = textil_ext_materialize_cache_lookup(
-		pc_item->ce->name, oid_to_hex(&pc_item->ce->oid));
-
-	if (source) {
-		write_pc_output(pc_item, state, source);
+	if (candidate->source) {
+		write_pc_output(pc_item, state, candidate->source);
 		return;
 	}
 
@@ -399,8 +367,8 @@ static void write_pc_takeover(struct parallel_checkout_item *pc_item,
 	if (output_index.recorded)
 		output_index.has_replaced_mtime = textil_checkout_replaced_mtime(
 			state, pc_item->ce, &output_index.replaced_mtime_sec);
-	result = textil_ext_materialize_to_fd(pc_item->ce->name, &pc_item->ce->oid,
-		conv_attrs_filter_name(&pc_item->ca), eval, fd, &output_index, &err);
+	result = textil_ext_materialize_to_fd(state->textil_wave, pc_item->ce,
+			&pc_item->ca, candidate, fd, &output_index, &err);
 	if (result < 0) {
 		error("%s", err.buf);
 		pc_item->status = PC_ITEM_FAILED;
@@ -594,73 +562,50 @@ static void send_batch(int fd, const size_t *item_ids, size_t nr)
 }
 
 
-static int materialize_takeover_batch(
-	const struct pc_takeover_candidate *candidates, size_t nr_candidates,
-	struct checkout *state)
+/*
+ * A worker can take a whole range only if no item needs the controller.
+ * Defer ordinary writes until the first takeover, then write the prefix
+ * and the remaining entries here in order. This consumes each decision
+ * once, including for path checkouts without a preflight wave.
+ */
+static int write_range_in_process(struct checkout *state, size_t start,
+				  size_t end, int allow_worker)
 {
 	size_t i;
-	int ret = 0;
+	int local = !allow_worker;
 
-	/* Byte sources were resolved in the preflight wave. Placeholder requests
-	 * instead carry each real output fd, including in a parallel checkout. */
-	for (i = 0; i < nr_candidates; i++) {
-		struct parallel_checkout_item *pc_item =
-			&parallel_checkout.items[candidates[i].item_id];
-		write_pc_takeover(pc_item, state, &candidates[i].eval_result);
-		if (pc_item->status != PC_ITEM_COLLIDED)
-			advance_progress_meter();
-		if (pc_item->status == PC_ITEM_FAILED)
-			ret = -1;
-	}
-	return ret;
-}
+	for (i = start; i < end; i++) {
+		struct parallel_checkout_item *item = &parallel_checkout.items[i];
+		struct textil_ext_checkout_candidate candidate = { 0 };
+		struct strbuf err = STRBUF_INIT;
+		int takeover = textil_ext_prepare_checkout(state->textil_wave,
+					item->ce, &item->ca, &candidate, &err);
 
-static int range_has_takeover_candidates(size_t start, size_t end)
-{
-	size_t item_id;
+		if (takeover < 0)
+			die("%s", err.buf);
+		if (!local) {
+			if (!takeover)
+				continue;
+			for (; start < i; start++) {
+				struct parallel_checkout_item *prev =
+					&parallel_checkout.items[start];
 
-	for (item_id = start; item_id < end; item_id++) {
-		struct textil_ext_eval_result ext_result;
-		if (pc_item_is_takeover_candidate(&parallel_checkout.items[item_id],
-						  &ext_result))
-			return 1;
-	}
-
-	return 0;
-}
-
-static void write_range_in_order(struct checkout *state, size_t start, size_t end)
-{
-	size_t item_id = start;
-
-	while (item_id < end) {
-		struct parallel_checkout_item *pc_item = &parallel_checkout.items[item_id];
-		struct textil_ext_eval_result ext_result;
-
-		if (pc_item_is_takeover_candidate(pc_item, &ext_result)) {
-			struct pc_takeover_candidate *takeovers = NULL;
-			size_t takeovers_nr = 0, takeovers_alloc = 0;
-
-			do {
-				ALLOC_GROW(takeovers, takeovers_nr + 1, takeovers_alloc);
-				takeovers[takeovers_nr].item_id = item_id;
-				takeovers[takeovers_nr].eval_result = ext_result;
-				takeovers_nr++;
-				item_id++;
-			} while (item_id < end &&
-				 pc_item_is_takeover_candidate(
-					 &parallel_checkout.items[item_id], &ext_result));
-
-			materialize_takeover_batch(takeovers, takeovers_nr, state);
-			free(takeovers);
-			continue;
+				write_pc_item(prev, state);
+				if (prev->status != PC_ITEM_COLLIDED)
+					advance_progress_meter();
+			}
+			local = 1;
 		}
-
-		write_pc_item(pc_item, state);
-		if (pc_item->status != PC_ITEM_COLLIDED)
+		if (takeover) {
+			write_pc_takeover(item, state, &candidate);
+			free(candidate.local_hex);
+		} else {
+			write_pc_item(item, state);
+		}
+		if (item->status != PC_ITEM_COLLIDED)
 			advance_progress_meter();
-		item_id++;
 	}
+	return local;
 }
 
 static struct pc_worker *setup_workers(struct checkout *state, int num_workers,
@@ -687,9 +632,8 @@ static struct pc_worker *setup_workers(struct checkout *state, int num_workers,
 			batch_size++;
 		batch_end = batch_beginning + batch_size;
 
-		if (range_has_takeover_candidates(batch_beginning, batch_end)) {
-			write_range_in_order(state, batch_beginning, batch_end);
-		} else if (batch_size) {
+		if (batch_size &&
+		    !write_range_in_process(state, batch_beginning, batch_end, 1)) {
 			struct pc_worker *worker = &workers[active_workers];
 			struct child_process *cp = &worker->cp;
 			size_t item_id;
@@ -864,7 +808,7 @@ static void gather_results_from_workers(struct pc_worker *workers,
 static void write_items_sequentially(struct checkout *state)
 {
 	flush_fscache();
-	write_range_in_order(state, 0, parallel_checkout.nr);
+	write_range_in_process(state, 0, parallel_checkout.nr, 0);
 }
 
 int run_parallel_checkout(struct checkout *state, int num_workers, int threshold,
