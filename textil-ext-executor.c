@@ -32,20 +32,11 @@
 
 static const char *phase_to_string(enum textil_ext_executor_phase phase);
 static char *make_cache_key(const char *path, const char *oid_hex);
-static struct strmap placeholder_cache = STRMAP_INIT;
 
 int textil_ext_identity_conversion(const struct conv_attrs *ca)
 {
 	return ca->crlf_action == CRLF_BINARY && !ca->ident &&
 		!ca->working_tree_encoding;
-}
-
-int textil_ext_placeholder_cache_lookup(const char *path, const char *oid_hex)
-{
-	char *key = make_cache_key(path, oid_hex);
-	int found = strmap_contains(&placeholder_cache, key);
-	free(key);
-	return found;
 }
 
 /* --- Env helper --------------------------------------------------------- */
@@ -1143,56 +1134,95 @@ static char *pointer_to_hex(const char *pointer, size_t size)
 	return hex;
 }
 
-static int blob_oid_is_pointer(
-	const struct object_id *oid,
-	const char *source_prefix,
-	int *is_pointer, char **pointer_hex,
-	struct strbuf *err)
+/*
+ * Match odb_read_object()'s replacement, corruption and lazy-fetch
+ * semantics. Unlike the optional checkin shortcut, this read is required.
+ * The packed stream API spools a delta before returning its size.
+ */
+static int read_pointer_hex(const struct object_id *oid,
+			    const char *source_prefix, char **hex,
+			    struct strbuf *err)
 {
+	const unsigned flags = OBJECT_INFO_LOOKUP_REPLACE |
+		OBJECT_INFO_DIE_IF_CORRUPT;
+	size_t limit = source_prefix ? TEXTIL_EXT_MAX_SOURCE_POINTER_BLOB_SIZE :
+		TEXTIL_EXT_MAX_POINTER_BLOB_SIZE;
+	struct object_database *odb = the_repository->objects;
+	struct object_info oi = OBJECT_INFO_INIT;
 	enum object_type type;
 	size_t size;
 	void *blob;
 
-	if (!oid || !is_pointer || !err)
-		BUG("textil_ext_blob_oid_is_lfs_pointer called with NULL argument");
-
-	blob = odb_read_object(the_repository->objects, oid, &type, &size);
-	if (!blob) {
-		strbuf_addf(err,
-			    _("textil-ext: failed to read blob '%s'"),
-			    oid_to_hex(oid));
-		return -1;
-	}
+	*hex = NULL;
+	oi.typep = &type;
+	oi.sizep = &size;
+	if (odb_read_object_info_extended(odb, oid, &oi, flags))
+		goto missing;
 	if (type != OBJ_BLOB) {
-		free(blob);
-		strbuf_addf(err,
-			    _("textil-ext: object '%s' is not a blob"),
+		strbuf_addf(err, _("textil-ext: object '%s' is not a blob"),
 			    oid_to_hex(oid));
 		return -1;
 	}
-
-	if (size > (source_prefix ? TEXTIL_EXT_MAX_SOURCE_POINTER_BLOB_SIZE :
-				   TEXTIL_EXT_MAX_POINTER_BLOB_SIZE)) {
-		free(blob);
-		*is_pointer = 0;
+	if (size > limit) {
+		trace2_counter_add(TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_SKIPPED_BLOB_BYTES, size);
 		return 0;
 	}
 
-	*is_pointer = source_prefix ?
-		starts_with(blob, source_prefix) :
-		blob_content_is_lfs_pointer(blob, size, NULL);
-	if (*is_pointer && pointer_hex)
-		*pointer_hex = pointer_to_hex(blob, size);
+	oi.contentp = &blob;
+	if (odb_read_object_info_extended(odb, oid, &oi, flags))
+		goto missing;
+	trace2_counter_add(TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_BLOB_READS, 1);
+	trace2_counter_add(TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_BLOB_BYTES, size);
+	if (source_prefix ? starts_with(blob, source_prefix) :
+	    blob_content_is_lfs_pointer(blob, size, NULL))
+		*hex = pointer_to_hex(blob, size);
 	free(blob);
 	return 0;
+
+missing:
+	strbuf_addf(err, _("textil-ext: failed to read blob '%s'"),
+		    oid_to_hex(oid));
+	return -1;
 }
 
-int textil_ext_blob_oid_is_lfs_pointer(
-	const struct object_id *oid,
-	int *is_pointer,
-	struct strbuf *err)
+int textil_ext_prepare_checkout(
+	struct textil_ext_checkout_wave *wave,
+	const struct cache_entry *ce, const struct conv_attrs *ca,
+	struct textil_ext_checkout_candidate *candidate, struct strbuf *err)
 {
-	return blob_oid_is_pointer(oid, NULL, is_pointer, NULL, err);
+	const char *filter = conv_attrs_filter_name(ca);
+
+	textil_ext_evaluate_for_checkout(filter, 1, &candidate->eval);
+	if (!candidate->eval.matched ||
+	    candidate->eval.action != TEXTIL_ACTION_TAKEOVER ||
+	    !textil_ext_identity_conversion(ca))
+		return 0;
+
+	/*
+	 * Only an entry actually classified for LFS can infer an ordinary
+	 * blob from a wave miss. Its OID is fixed while CE_UPDATE is set,
+	 * including during a parallel collision retry. Materialize-only
+	 * rules and path checkouts still need their own classification.
+	 */
+	if (wave && ce->textil_lfs_classified && filter &&
+	    !strcmp(filter, "lfs")) {
+		char *key;
+
+		if (strmap_empty(&wave->sources) &&
+		    strmap_empty(&wave->placeholders))
+			return 0;
+		key = make_cache_key(ce->name, oid_to_hex(&ce->oid));
+		candidate->source = strmap_get(&wave->sources, key);
+		if (!candidate->source)
+			candidate->placeholder_hex =
+				strmap_get(&wave->placeholders, key);
+		free(key);
+		return candidate->source || candidate->placeholder_hex;
+	}
+
+	if (read_pointer_hex(&ce->oid, NULL, &candidate->local_hex, err))
+		return -1;
+	return !!candidate->local_hex;
 }
 
 int textil_ext_lfs_size_differs(
@@ -1239,45 +1269,17 @@ int textil_ext_lfs_size_differs(
 	return is_pointer && pointer_size != (uint64_t)file_size;
 }
 
-static int blob_oid_is_takeover_candidate(
-	const struct object_id *oid,
-	const char *filter_name,
-	enum textil_ext_executor_phase phase,
-	int *is_pointer, char **pointer_hex,
-	struct strbuf *err)
-{
-	const char *source_prefix;
-
-	*is_pointer = 0;
-	if (!filter_name)
-		return 0;
-	if (!strcmp(filter_name, "lfs"))
-		return blob_oid_is_pointer(oid, NULL, is_pointer, pointer_hex, err);
-	if (phase != TEXTIL_EXT_EXEC_PHASE_PREFLIGHT)
-		return 0;
-	if (!strcmp(filter_name, "p4"))
-		source_prefix = "version https://textil.dev/spec/perforce-pointer/";
-	else if (!strcmp(filter_name, "svn"))
-		source_prefix = "version https://textil.dev/spec/subversion-pointer/";
-	else
-		return 0;
-
-	/* Rust textil-source-pointer owns validation; only select candidates. */
-	return blob_oid_is_pointer(oid, source_prefix, is_pointer, pointer_hex, err);
-}
-
-static void textil_ext_collect_takeover_batch(
+static void collect_preflight_items(
 	struct index_state *index,
 	const char *operation,
 	const char *repo_root,
-	enum textil_ext_executor_phase phase,
 	struct textil_ext_takeover_batch *batch_out)
 {
 	int i;
 	int alloc = 0;
 
 	memset(batch_out, 0, sizeof(*batch_out));
-	batch_out->phase = phase;
+	batch_out->phase = TEXTIL_EXT_EXEC_PHASE_PREFLIGHT;
 	batch_out->operation = operation;
 	batch_out->repo_root = repo_root;
 
@@ -1288,8 +1290,8 @@ static void textil_ext_collect_takeover_batch(
 		const char *filter_name;
 		struct textil_ext_takeover_item *item;
 		struct strbuf pointer_err = STRBUF_INIT;
-		int is_pointer = 0;
-		char *pointer_hex = NULL;
+		const char *source_prefix = NULL;
+		char *pointer_hex;
 
 		if (!(ce->ce_flags & CE_UPDATE))
 			continue;
@@ -1300,28 +1302,27 @@ static void textil_ext_collect_takeover_batch(
 		filter_name = conv_attrs_filter_name(&ca);
 		if (!textil_ext_identity_conversion(&ca))
 			continue; /* Git owns EOL/ident/encoding and custom filter chains. */
-		if (phase == TEXTIL_EXT_EXEC_PHASE_MATERIALIZE &&
-		    textil_ext_placeholder_cache_lookup(ce->name, oid_to_hex(&ce->oid)))
-			continue;
-		if (phase == TEXTIL_EXT_EXEC_PHASE_PREFLIGHT)
-			textil_ext_evaluate_for_preflight(
-				filter_name, 1, &ext_result);
-		else if (phase == TEXTIL_EXT_EXEC_PHASE_MATERIALIZE)
-			textil_ext_evaluate_for_checkout(
-				filter_name, 1, &ext_result);
-		else
-			BUG("unsupported checkout batch collection phase: %d",
-			    phase);
-
+		textil_ext_evaluate_for_preflight(filter_name, 1, &ext_result);
 		if (!ext_result.matched ||
-		    ext_result.action != TEXTIL_ACTION_TAKEOVER)
+		    ext_result.action != TEXTIL_ACTION_TAKEOVER || !filter_name)
 			continue;
 
-		if (blob_oid_is_takeover_candidate(&ce->oid, filter_name, phase,
-						  &is_pointer, &pointer_hex, &pointer_err))
+		/* Source filters own validation and all non-preflight work. */
+		if (!strcmp(filter_name, "p4"))
+			source_prefix = "version https://textil.dev/spec/"
+				"perforce-pointer/";
+		else if (!strcmp(filter_name, "svn"))
+			source_prefix = "version https://textil.dev/spec/"
+				"subversion-pointer/";
+		else if (strcmp(filter_name, "lfs"))
+			continue;
+
+		if (read_pointer_hex(&ce->oid, source_prefix, &pointer_hex,
+				     &pointer_err))
 			die("%s", pointer_err.buf);
 		strbuf_release(&pointer_err);
-		if (!is_pointer)
+		ce->textil_lfs_classified = !source_prefix;
+		if (!pointer_hex)
 			continue;
 
 		ALLOC_GROW(batch_out->items,
@@ -1330,8 +1331,7 @@ static void textil_ext_collect_takeover_batch(
 		memset(item, 0, sizeof(*item));
 		item->path = xstrdup(ce->name);
 		item->rule_id = ext_result.rule_id;
-		item->attr_filter = filter_name ?
-			xstrdup(filter_name) : NULL;
+		item->attr_filter = xstrdup(filter_name);
 		item->blob_oid = xstrdup(oid_to_hex(&ce->oid));
 		item->pointer_hex = pointer_hex;
 		item->is_regular_file = 1;
@@ -1357,9 +1357,7 @@ int textil_ext_collect_preflight_takeover_batch(
 	int overwrite = options->reset != UNPACK_RESET_NONE;
 	struct strbuf absence_path = STRBUF_INIT;
 
-	textil_ext_collect_takeover_batch(index, operation, repo_root,
-					  TEXTIL_EXT_EXEC_PHASE_PREFLIGHT,
-					  batch_out);
+	collect_preflight_items(index, operation, repo_root, batch_out);
 	for (i = 0; i < batch_out->nr_items; i++) {
 		struct textil_ext_takeover_item *item = &batch_out->items[i];
 		int pos = index_name_pos(source_index, item->path, strlen(item->path));
@@ -1406,17 +1404,6 @@ int textil_ext_collect_preflight_takeover_batch(
 	}
 	strbuf_release(&absence_path);
 	return 0;
-}
-
-void textil_ext_collect_materialize_takeover_batch(
-	struct index_state *index,
-	const char *operation,
-	const char *repo_root,
-	struct textil_ext_takeover_batch *batch_out)
-{
-	textil_ext_collect_takeover_batch(index, operation, repo_root,
-					  TEXTIL_EXT_EXEC_PHASE_MATERIALIZE,
-					  batch_out);
 }
 
 /* --- Executor ----------------------------------------------------------- */
@@ -1538,17 +1525,6 @@ enum textil_ext_executor_status textil_ext_execute_takeover_batch(
 		status = execute_preflight_slice(&slice, &request, err);
 		if (status != TEXTIL_EXT_EXECUTOR_OK)
 			break;
-		if (batch->phase == TEXTIL_EXT_EXEC_PHASE_PREFLIGHT) {
-			int i;
-			for (i = 0; i < slice.nr_items; i++) {
-				const struct textil_ext_takeover_item *item = &slice.items[i];
-				if (item->projected == 2) {
-					char *key = make_cache_key(item->path, item->blob_oid);
-					strmap_put(&placeholder_cache, key, (void *)1);
-					free(key);
-				}
-			}
-		}
 		start += slice.nr_items;
 	}
 	strbuf_release(&request);
@@ -1638,15 +1614,8 @@ void textil_ext_takeover_batch_release(struct textil_ext_takeover_batch *batch)
 	}
 }
 
-/* --- Materialize pre-resolution cache ----------------------------------- */
+/* --- Materialize sources ------------------------------------------------ */
 
-#include "strmap.h"
-
-/*
- * Global cache: "path\toid" → completed source range.
- * Populated once before the sequential checkout loop, looked up per-file.
- */
-static struct strmap materialize_cache = STRMAP_INIT;
 static struct strmap source_handles = STRMAP_INIT;
 
 int textil_ext_copy_source_to_fd(const struct textil_ext_source *source, int out_fd)
@@ -1677,7 +1646,6 @@ int textil_ext_copy_source_to_fd(const struct textil_ext_source *source, int out
 	}
 	return 0;
 }
-static int materialize_cache_populated;
 
 static char *make_cache_key(const char *path, const char *oid_hex)
 {
@@ -1688,167 +1656,157 @@ static char *make_cache_key(const char *path, const char *oid_hex)
 	return strbuf_detach(&key, NULL);
 }
 
-int textil_ext_preresolve_materialize_cache(
-	const struct textil_ext_takeover_batch *preflight_batch,
-	struct strbuf *err)
+int textil_ext_prepare_checkout_wave(
+	struct textil_ext_checkout_wave *wave,
+	struct textil_ext_takeover_batch *preflight, struct strbuf *err)
 {
-	struct textil_ext_takeover_batch mat_batch;
-	struct textil_ext_takeover_item *items;
+	struct textil_ext_takeover_batch mat = *preflight;
 	struct textil_ext_materialize_batch_result result;
-	struct strbuf main_wt = STRBUF_INIT;
+	struct textil_ext_eval_result eval;
 	enum textil_ext_executor_status status;
 	int i;
 
-	if (materialize_cache_populated)
-		return 0;
-	if (!preflight_batch || preflight_batch->nr_items <= 0)
+	wave->repo_root = preflight->repo_root;
+	if (!preflight->nr_items)
 		return 0;
 
-	/* materialize batch を preflight batch と同じ候補で構築する */
-	CALLOC_ARRAY(items, preflight_batch->nr_items);
-	for (i = 0; i < preflight_batch->nr_items; i++) {
-		const struct textil_ext_takeover_item *src = &preflight_batch->items[i];
-		items[i].path = xstrdup(src->path);
-		items[i].rule_id = src->rule_id;
-		items[i].attr_filter = src->attr_filter ? xstrdup(src->attr_filter) : NULL;
-		items[i].blob_oid = src->blob_oid ? xstrdup(src->blob_oid) : NULL;
-		items[i].pointer_hex = src->pointer_hex ? xstrdup(src->pointer_hex) : NULL;
-		items[i].is_regular_file = src->is_regular_file;
-		items[i].strict = src->strict;
-		items[i].capabilities = src->capabilities;
-		items[i].nr_capabilities = src->nr_capabilities;
+	/*
+	 * Only regular LFS entries can be eager. Their materialize rule
+	 * need not be their preflight rule. Keep the eager items in order
+	 * at the front of the existing array; the caller releases it all.
+	 */
+	textil_ext_evaluate_for_checkout("lfs", 1, &eval);
+	if (!eval.matched || eval.action != TEXTIL_ACTION_TAKEOVER)
+		return 0;
+	mat.phase = TEXTIL_EXT_EXEC_PHASE_MATERIALIZE;
+	mat.nr_items = 0;
+	for (i = 0; i < preflight->nr_items; i++) {
+		struct textil_ext_takeover_item *item = &preflight->items[i];
+
+		if (item->projected == 1 || strcmp(item->attr_filter, "lfs"))
+			continue;
+		if (item->projected == 2) {
+			char *key = make_cache_key(item->path, item->blob_oid);
+
+			strmap_put(&wave->placeholders, key, item->pointer_hex);
+			item->pointer_hex = NULL;
+			free(key);
+			continue;
+		}
+		FREE_AND_NULL(item->old_blob_oid);
+		item->rule_id = eval.rule_id;
+		item->strict = eval.strict;
+		item->capabilities = eval.capabilities;
+		item->nr_capabilities = eval.nr_capabilities;
+		if (i != mat.nr_items)
+			SWAP(*item, mat.items[mat.nr_items]);
+		mat.nr_items++;
 	}
-
-	textil_ext_resolve_worktree_root(&main_wt);
-	memset(&mat_batch, 0, sizeof(mat_batch));
-	mat_batch.phase = TEXTIL_EXT_EXEC_PHASE_MATERIALIZE;
-	mat_batch.operation = "checkout";
-	mat_batch.repo_root = main_wt.buf;
-	mat_batch.items = items;
-	mat_batch.nr_items = preflight_batch->nr_items;
+	if (!mat.nr_items)
+		return 0;
 
 	textil_ext_materialize_batch_result_init(&result);
-	status = textil_ext_resolve_materialize_batch(&mat_batch, &result, err);
-
+	status = textil_ext_resolve_materialize_batch(&mat, &result, err);
 	if (status != TEXTIL_EXT_EXECUTOR_OK) {
 		textil_ext_materialize_batch_result_release(&result);
-		strbuf_release(&main_wt);
-		textil_ext_takeover_batch_release(&mat_batch);
-		free(items);
 		return -1;
 	}
+	for (i = 0; i < mat.nr_items; i++) {
+		char *key = make_cache_key(mat.items[i].path,
+					   mat.items[i].blob_oid);
 
-	if (result.sources.nr != preflight_batch->nr_items)
-		BUG("preresolve: batch returned %lu sources for %d items",
-		    (unsigned long)result.sources.nr, preflight_batch->nr_items);
-
-	/* cache にストアする */
-	for (i = 0; i < preflight_batch->nr_items; i++) {
-		char *key = make_cache_key(
-			preflight_batch->items[i].path,
-			preflight_batch->items[i].blob_oid);
-		strmap_put(&materialize_cache, key, result.sources.items[i].util);
+		strmap_put(&wave->sources, key, result.sources.items[i].util);
 		result.sources.items[i].string = NULL;
 		result.sources.items[i].util = NULL;
 		free(key);
 	}
-	materialize_cache_populated = 1;
-
 	textil_ext_materialize_batch_result_release(&result);
-	strbuf_release(&main_wt);
-	textil_ext_takeover_batch_release(&mat_batch);
-	free(items);
 	return 0;
 }
 
-const struct textil_ext_source *textil_ext_materialize_cache_lookup(
-	const char *path, const char *blob_oid_hex)
-{
-	char *key;
-	const struct textil_ext_source *source;
-
-	if (!materialize_cache_populated)
-		return NULL;
-	key = make_cache_key(path, blob_oid_hex);
-	source = strmap_get(&materialize_cache, key);
-	free(key);
-	return source;
-}
-
-void textil_ext_materialize_cache_clear(void)
+void textil_ext_clear_checkout_wave(struct textil_ext_checkout_wave *wave)
 {
 	struct hashmap_iter iter;
 	struct strmap_entry *entry;
 
-	hashmap_for_each_entry(&materialize_cache.map, &iter, entry, ent) {
+	strmap_for_each_entry(&wave->sources, &iter, entry) {
 		struct textil_ext_source *source = entry->value;
 		free(source->path);
 		free(source);
 	}
-	hashmap_for_each_entry(&source_handles.map, &iter, entry, ent) {
+	strmap_for_each_entry(&source_handles, &iter, entry) {
 		int *fd = entry->value;
 		close(*fd);
 		free(fd);
 	}
 	strmap_clear(&source_handles, 0);
-	strmap_clear(&materialize_cache, 0);
-	materialize_cache_populated = 0;
-	strmap_clear(&placeholder_cache, 0);
+	strmap_clear(&wave->sources, 0);
+	strmap_clear(&wave->placeholders, 1);
 }
 
-/* --- Materialize one-to-fd helper --------------------------------------- */
-
-int textil_ext_materialize_one_to_fd(
-	const char *ce_name,
-	const struct object_id *ce_oid,
-	const char *attr_filter,
-	const struct textil_ext_eval_result *eval_result,
-	const char *repo_root,
-	int out_fd,
+int textil_ext_materialize_to_fd(
+	const struct textil_ext_checkout_wave *wave,
+	const struct cache_entry *ce, const struct conv_attrs *ca,
+	const struct textil_ext_checkout_candidate *candidate, int out_fd,
+	const struct textil_ext_output_index *output_index MAYBE_UNUSED,
 	struct strbuf *err)
 {
-	struct textil_ext_takeover_batch batch;
-	struct textil_ext_takeover_item item;
+	struct textil_ext_takeover_item item = { 0 };
+	struct textil_ext_takeover_batch batch = {
+		.operation = "checkout",
+		.items = &item,
+		.nr_items = 1,
+	};
+	struct strbuf root = STRBUF_INIT;
 	struct textil_ext_materialize_batch_result result;
-	enum textil_ext_executor_status st;
+	enum textil_ext_executor_status status;
 	int ret = -1;
 
-	memset(&batch, 0, sizeof(batch));
-	memset(&item, 0, sizeof(item));
-	textil_ext_materialize_batch_result_init(&result);
-
-	item.path = xstrdup(ce_name);
-	item.rule_id = eval_result->rule_id;
-	item.attr_filter = attr_filter ? xstrdup(attr_filter) : NULL;
-	item.blob_oid = xstrdup(oid_to_hex(ce_oid));
-	{
-		int is_pointer;
-		if (blob_oid_is_pointer(ce_oid, NULL, &is_pointer, &item.pointer_hex, err))
-			goto cleanup;
-	}
+	if (!wave)
+		textil_ext_resolve_worktree_root(&root);
+	batch.repo_root = wave ? wave->repo_root : root.buf;
+	item.path = xstrdup(ce->name);
+	item.rule_id = candidate->eval.rule_id;
+	item.attr_filter = xstrdup_or_null(conv_attrs_filter_name(ca));
+	item.blob_oid = xstrdup(oid_to_hex(&ce->oid));
+	item.pointer_hex = candidate->placeholder_hex ?
+		candidate->placeholder_hex : candidate->local_hex;
 	item.is_regular_file = 1;
-	item.strict = eval_result->strict;
-	item.capabilities = eval_result->capabilities;
-	item.nr_capabilities = eval_result->nr_capabilities;
+	item.strict = candidate->eval.strict;
+	item.capabilities = candidate->eval.capabilities;
+	item.nr_capabilities = candidate->eval.nr_capabilities;
 
-	batch.phase = TEXTIL_EXT_EXEC_PHASE_MATERIALIZE;
-	batch.operation = "checkout";
-	batch.repo_root = repo_root;
-	batch.items = &item;
-	batch.nr_items = 1;
-
-	st = textil_ext_resolve_materialize_batch(&batch, &result, err);
-	if (st != TEXTIL_EXT_EXECUTOR_OK) {
-		error("textil-ext: materialize failed for '%s': %s",
-		      ce_name, err->buf);
+#if defined(GIT_WINDOWS_NATIVE) && defined(SUPPORTS_SIMPLE_IPC)
+	/* Only an explicit materialize reply permits a byte copy. */
+	batch.phase = TEXTIL_EXT_EXEC_PHASE_CHECKOUT_FILE;
+	batch.output_handle = (uint64_t)(uintptr_t)_get_osfhandle(out_fd);
+	batch.output_process = GetCurrentProcessId();
+	batch.output_index = *output_index;
+	status = textil_ext_execute_takeover_batch(&batch, err);
+	if (status != TEXTIL_EXT_EXECUTOR_OK)
+		goto cleanup;
+	if (item.projected == 2) {
+		ret = 1;
 		goto cleanup;
 	}
-
-	ret = textil_ext_copy_source_to_fd(result.sources.items[0].util, out_fd);
-
-cleanup:
-	textil_ext_takeover_batch_release(&batch);
+#endif
+	batch.phase = TEXTIL_EXT_EXEC_PHASE_MATERIALIZE;
+	textil_ext_materialize_batch_result_init(&result);
+	status = textil_ext_resolve_materialize_batch(&batch, &result, err);
+	if (status == TEXTIL_EXT_EXECUTOR_OK)
+		ret = textil_ext_copy_source_to_fd(result.sources.items[0].util,
+						   out_fd);
+	else
+		error("textil-ext: materialize failed for '%s': %s",
+		      ce->name, err->buf);
 	textil_ext_materialize_batch_result_release(&result);
+
+#if defined(GIT_WINDOWS_NATIVE) && defined(SUPPORTS_SIMPLE_IPC)
+cleanup:
+#endif
+	item.pointer_hex = NULL; /* borrowed from candidate */
+	textil_ext_takeover_batch_release(&batch);
+	strbuf_release(&root);
 	return ret;
 }
 
@@ -2241,56 +2199,6 @@ enum textil_ext_executor_status textil_ext_checkin_convert_fd_to_buf(
 		unlink(item.input_path);
 	textil_ext_takeover_batch_release(&batch);
 	return ret;
-}
-
-/*
- * The controller duplicates this exact still-open output. A pathname from a
- * filter is not an output identity. Errors never fall through to a byte copy.
- */
-int textil_ext_try_install_placeholder(const char *path,
-	const struct object_id *oid, const char *filter,
-	const struct textil_ext_eval_result *eval, int out_fd,
-	const struct textil_ext_output_index *output_index, struct strbuf *err)
-{
-#if defined(GIT_WINDOWS_NATIVE) && defined(SUPPORTS_SIMPLE_IPC)
-	struct textil_ext_takeover_batch batch = { 0 };
-	struct textil_ext_takeover_item item = { 0 };
-	struct strbuf root = STRBUF_INIT;
-	enum textil_ext_executor_status status;
-	int ret;
-
-	textil_ext_resolve_worktree_root(&root);
-	item.path = xstrdup(path);
-	item.rule_id = eval->rule_id;
-	item.attr_filter = filter ? xstrdup(filter) : NULL;
-	item.blob_oid = xstrdup(oid_to_hex(oid));
-	item.is_regular_file = 1;
-	item.strict = eval->strict;
-	item.capabilities = eval->capabilities;
-	item.nr_capabilities = eval->nr_capabilities;
-	batch.phase = TEXTIL_EXT_EXEC_PHASE_CHECKOUT_FILE;
-	batch.operation = "checkout";
-	batch.repo_root = root.buf;
-	batch.items = &item;
-	batch.nr_items = 1;
-	batch.output_handle = (uint64_t)(uintptr_t)_get_osfhandle(out_fd);
-	batch.output_process = GetCurrentProcessId();
-	batch.output_index = *output_index;
-	{
-		int is_pointer;
-		if (blob_oid_is_pointer(oid, NULL, &is_pointer, &item.pointer_hex, err))
-			ret = -1;
-		else {
-			status = textil_ext_execute_takeover_batch(&batch, err);
-			ret = status != TEXTIL_EXT_EXECUTOR_OK ? -1 : item.projected == 2;
-		}
-	}
-	textil_ext_takeover_batch_release(&batch);
-	strbuf_release(&root);
-	return ret;
-#else
-	return 0;
-#endif
 }
 
 struct tempfile *textil_ext_open_checkout_temp(const char *path, unsigned int mode)

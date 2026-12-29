@@ -3,6 +3,8 @@
 
 #include "strbuf.h"
 #include "string-list.h"
+#include "strmap.h"
+#include "textil-ext-policy.h"
 
 /*
  * Textil Git Extension Controller Client
@@ -145,26 +147,13 @@ enum textil_ext_executor_status textil_ext_execute_takeover_batch(
 	struct textil_ext_takeover_batch *batch,
 	struct strbuf *err);
 
-struct textil_ext_eval_result; /* forward declaration (textil-ext-policy.h) */
 struct object_id; /* forward declaration (hash.h) */
 struct strbuf; /* forward declaration */
 struct conv_attrs;
 struct tempfile;
 int textil_ext_identity_conversion(const struct conv_attrs *ca);
-int textil_ext_placeholder_cache_lookup(const char *path, const char *oid_hex);
-/*
- * 1 installed (including native empty), 0 MaterializeBytes, -1 typed failure.
- * output_index: from struct checkout (textil_records_index, never for a
- * --temp output, and textil_checkout_replaced_mtime()).
- */
-int textil_ext_try_install_placeholder(const char *path, const struct object_id *oid,
-	const char *filter, const struct textil_ext_eval_result *eval, int out_fd,
-	const struct textil_ext_output_index *output_index, struct strbuf *err);
 struct tempfile *textil_ext_open_checkout_temp(const char *path, unsigned int mode);
 int textil_ext_publish_checkout_temp(struct tempfile **temp, const char *path);
-int textil_ext_materialize_to_fd(const char *path, const struct object_id *oid,
-	const char *filter, const struct textil_ext_eval_result *eval, int out_fd,
-	const struct textil_ext_output_index *output_index, struct strbuf *err);
 struct index_state;
 /* Metadata-only for identity takeover; never expose sparse backing as bytes. */
 int textil_ext_open_clean_input(struct index_state *index, const char *path);
@@ -216,19 +205,37 @@ enum textil_ext_executor_status textil_ext_resolve_materialize_batch(
 	struct strbuf *err);
 
 /*
- * Compatibility helper retained for downstream checkout callers that have not
- * migrated to generic takeover handling yet.
- *
- * This helper is not used by preflight collection or the executor's generic
- * production flow in this file.
- *
- * Returns 0 on success and sets *is_pointer to 1 or 0.
- * Returns -1 on object read/type failure and appends a diagnostic to err.
+ * Only check_updates owns a preflight wave. Both maps are keyed by
+ * (path, blob OID); neither includes ordinary Git outputs.
  */
-int textil_ext_blob_oid_is_lfs_pointer(
-	const struct object_id *oid,
-	int *is_pointer,
-	struct strbuf *err);
+struct textil_ext_checkout_wave {
+	const char *repo_root;
+	struct strmap sources;
+	struct strmap placeholders;
+};
+
+struct textil_ext_checkout_candidate {
+	struct textil_ext_eval_result eval;
+	const struct textil_ext_source *source;
+	char *placeholder_hex; /* borrowed from the wave */
+	char *local_hex; /* owned by the caller for a standalone checkout */
+};
+
+/* 1 takeover, 0 ordinary Git output, -1 read error. */
+int textil_ext_prepare_checkout(
+	struct textil_ext_checkout_wave *wave,
+	const struct cache_entry *ce, const struct conv_attrs *ca,
+	struct textil_ext_checkout_candidate *candidate, struct strbuf *err);
+
+/*
+ * For a takeover without an eager source, offer the exact still-open
+ * output to the controller. 1 installed, 0 copied bytes, -1 failure.
+ */
+int textil_ext_materialize_to_fd(
+	const struct textil_ext_checkout_wave *wave,
+	const struct cache_entry *ce, const struct conv_attrs *ca,
+	const struct textil_ext_checkout_candidate *candidate, int out_fd,
+	const struct textil_ext_output_index *output_index, struct strbuf *err);
 
 /*
  * Whether the size alone proves that the worktree file at path, a regular file
@@ -244,26 +251,6 @@ int textil_ext_lfs_size_differs(
 	const char *path,
 	const struct object_id *oid,
 	off_t file_size);
-
-/*
- * High-level helper: resolve and copy a single file to an open fd.
- *
- * Builds a 1-item materialize batch from the eval_result and file metadata,
- * calls the batch-first materialize resolution API, and copies the returned
- * source range to out_fd.
- * All internal resources (batch, string_list, strbuf) are cleaned up.
- *
- * Returns 0 on success, -1 on any failure (error() already emitted).
- * The caller retains ownership of out_fd (not closed by this function).
- */
-int textil_ext_materialize_one_to_fd(
-	const char *ce_name,
-	const struct object_id *ce_oid,
-	const char *attr_filter,
-	const struct textil_ext_eval_result *eval_result,
-	const char *repo_root,
-	int out_fd,
-	struct strbuf *err);
 
 /*
  * For a writer of worktree files that is no checkout (`git apply`): when buf,
@@ -364,46 +351,14 @@ void textil_ext_resolve_worktree_root(struct strbuf *out);
  */
 void textil_ext_takeover_batch_release(struct textil_ext_takeover_batch *batch);
 
-/* --- Materialize pre-resolution cache ----------------------------------- */
-
 /*
- * Batch-first materialize cache.
- *
- * Pre-resolves all materialize sources in a single IPC roundtrip before
- * the per-file checkout loop. entry.c looks up pre-resolved sources here
- * instead of issuing per-file IPC.
- *
- * Lifecycle: create after preflight, populate with preresolve, lookup during
- * checkout, destroy after the checkout wave completes.
+ * Consume the preflight dispositions before checkout starts. The batch
+ * may be reordered and is released by its caller after this call.
  */
-
-/*
- * Populate the global materialize cache from a preflight batch.
- *
- * Builds a materialize-phase batch from the same items used for preflight,
- * resolves all sources in one IPC call, and stores them keyed by
- * "path\toid" for O(1) lookup during sequential checkout.
- *
- * Returns 0 on success. On failure, returns -1 and appends to err.
- * If the cache is already populated, this is a no-op (returns 0).
- */
-int textil_ext_preresolve_materialize_cache(
-	const struct textil_ext_takeover_batch *preflight_batch,
-	struct strbuf *err);
-
-/*
- * Completed range owned by this checkout wave. A hit is the eager decision:
- * the caller writes an ordinary O_EXCL output. Placeholders are excluded
- * from the materialize wave, so they and wave misses return NULL.
- */
-const struct textil_ext_source *textil_ext_materialize_cache_lookup(
-	const char *path, const char *blob_oid_hex);
-
-/*
- * Release all resources held by the global materialize cache.
- * Safe to call when the cache is empty or not populated.
- */
-void textil_ext_materialize_cache_clear(void);
+int textil_ext_prepare_checkout_wave(
+	struct textil_ext_checkout_wave *wave,
+	struct textil_ext_takeover_batch *preflight, struct strbuf *err);
+void textil_ext_clear_checkout_wave(struct textil_ext_checkout_wave *wave);
 
 /* --- Preflight collection ----------------------------------------------- */
 
@@ -430,11 +385,5 @@ int textil_ext_collect_preflight_takeover_batch(
 	const char *repo_root,
 	struct textil_ext_takeover_batch *batch_out,
 	struct strbuf *err);
-
-void textil_ext_collect_materialize_takeover_batch(
-	struct index_state *index,
-	const char *operation,
-	const char *repo_root,
-	struct textil_ext_takeover_batch *batch_out);
 
 #endif /* TEXTIL_EXT_EXECUTOR_H */

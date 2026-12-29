@@ -973,6 +973,190 @@ test_expect_success 'materialize E2E: path checkout fallback includes repo_root'
 	grep "\"items\":1" "$trace_log" &&
 	grep "\"repo_root_present\":true" "$trace_log"
 '
+
+# Count the ODB bodies used to decide takeover, not the number of times
+# the controller receives pointer_hex or Git writes a normal output.
+check_pointer_reads () {
+	trace="$TRASH_DIRECTORY/checkout.trace" &&
+	total=0 &&
+	for size in "$@"
+	do
+		total=$((total + size))
+	done &&
+	sed -n 's/.*"name":"checkout_blob_\([^"]*\)","count":\([0-9]*\).*/\1 \2/p' \
+		"$trace" >reads &&
+	sort reads >actual &&
+	printf "bytes %s\nreads %s\n" "$total" "$#" >expect &&
+	test_cmp expect actual
+}
+
+check_mixed_reads () {
+	check_pointer_reads "$@" &&
+	grep "\"name\":\"checkout_skipped_blob_bytes\"" "$trace" >skipped &&
+	test_line_count = 1 skipped &&
+	grep "\"count\":8193}" skipped
+}
+
+trace_checkout () {
+	rm -f "$TRASH_DIRECTORY/checkout.trace" &&
+	env GIT_TRACE2_EVENT="$TRASH_DIRECTORY/checkout.trace" \
+		GIT_TRACE2_EVENT_NESTING=10 \
+		GIT_TEST_CHECKOUT_WORKERS="$workers" \
+		TEXTIL_GIT_EXT_POLICY_PATH="$policy" \
+		TEXTIL_GIT_EXT_POLICY_VERSION=v1 \
+		TEXTIL_GIT_EXT_ENDPOINT="$IPC_PATH" \
+		git checkout "$@"
+}
+
+test_expect_success 'setup: ordinary blobs and a pointer under one filter' '
+	git init mixed-blobs &&
+	(
+		cd mixed-blobs &&
+		echo "*.bin filter=lfs -text" >.gitattributes &&
+		git add .gitattributes &&
+		git commit -m base &&
+		git branch -M base &&
+		git switch -c ordinary &&
+		echo ordinary >a.bin &&
+		test-tool genzeros 8193 >b.bin &&
+		git add a.bin b.bin &&
+		git commit -m ordinary &&
+		git switch -c mixed &&
+		write_pointer "$(printf "%064d" 1)" 9 >c.bin &&
+		# With two workers, the first range has a negative prefix
+		# before the takeover; the second can run in a worker.
+		echo plain >d.txt &&
+		echo plain >e.txt &&
+		git add c.bin d.txt e.txt &&
+		git commit -m mixed &&
+		git switch base
+	)
+'
+
+test_expect_success 'checkout reads only small candidates once per entry' '
+	test_when_finished stop_executor_server &&
+	restart_server batch-checkout &&
+	(
+		cd mixed-blobs &&
+		policy="$TRASH_DIRECTORY/policy-ipc-mat-takeover.json" &&
+		small=$(git cat-file -s mixed:a.bin) &&
+		pointer=$(git cat-file -s mixed:c.bin) &&
+		git show mixed:b.bin >large &&
+		for workers in 1 2
+		do
+			trace_checkout ordinary &&
+			check_mixed_reads "$small" &&
+			test_cmp_bin large b.bin &&
+			git checkout -f base &&
+			trace_checkout mixed &&
+			check_mixed_reads "$small" "$pointer" &&
+			if test "$workers" = 2
+			then
+				grep ".event.:.child_start..*checkout--worker" \
+					"$trace"
+			fi &&
+			grep materialized-by-textil-batch c.bin &&
+			grep ordinary a.bin &&
+			test_cmp_bin large b.bin &&
+			git checkout -f base &&
+			trace_checkout mixed -- a.bin b.bin c.bin d.txt e.txt &&
+			check_mixed_reads "$small" "$pointer" &&
+			grep materialized-by-textil-batch c.bin &&
+			test_cmp_bin large b.bin &&
+			git reset --hard base &&
+			git repack -ad || exit 1
+		done
+	)
+'
+
+test_expect_success CASE_INSENSITIVE_FS 'collision retries reuse wave decisions' '
+	test_when_finished stop_executor_server &&
+	restart_server batch-checkout &&
+	git clone -b base mixed-blobs colliding &&
+	(
+		cd colliding &&
+		policy="$TRASH_DIRECTORY/policy-ipc-mat-takeover.json" &&
+		workers=2 &&
+		small=$(git rev-parse origin/mixed:a.bin) &&
+		pointer=$(git rev-parse origin/mixed:c.bin) &&
+		git switch -c collision &&
+		git update-index --index-info <<-EOF &&
+		100644 $pointer	A.bin
+		100644 $small	a.bin
+		100644 $small	d.txt
+		100644 $small	e.txt
+		EOF
+		git commit -m collision &&
+		git checkout -f base &&
+		trace_checkout -f collision &&
+		check_pointer_reads "$(git cat-file -s "$small")" \
+			"$(git cat-file -s "$pointer")" &&
+		grep "collision/basename" "$trace" &&
+		echo ordinary >expected &&
+		test_cmp expected a.bin
+	)
+'
+
+test_expect_success 'materialize-only policy still takes over a wave miss' '
+	test_when_finished stop_executor_server &&
+	restart_server batch-checkout &&
+	(
+		cd mixed-blobs &&
+		policy="$TRASH_DIRECTORY/materialize-only.json" &&
+		sed "s/\"preflight\", //" \
+			"$TRASH_DIRECTORY/policy-ipc-mat-takeover.json" >"$policy" &&
+		workers=2 &&
+		trace_checkout mixed &&
+		check_mixed_reads "$(git cat-file -s mixed:a.bin)" \
+			"$(git cat-file -s mixed:c.bin)" &&
+		grep materialized-by-textil-batch c.bin &&
+		git checkout -f base
+	)
+'
+
+test_expect_success 'checkout sizes the replacement rather than the original' '
+	test_when_finished stop_executor_server &&
+	restart_server batch-checkout &&
+	(
+		cd mixed-blobs &&
+		policy="$TRASH_DIRECTORY/policy-ipc-mat-takeover.json" &&
+		workers=1 &&
+		big=$(git rev-parse ordinary:b.bin) &&
+		pointer=$(git rev-parse mixed:c.bin) &&
+		git replace "$big" "$pointer" &&
+		trace_checkout ordinary &&
+		check_pointer_reads "$(git cat-file -s ordinary:a.bin)" \
+			"$(git cat-file -s "$pointer")" &&
+		grep materialized-by-textil-batch b.bin &&
+		git checkout -f base &&
+		git replace -d "$big"
+	)
+'
+
+test_expect_success 'preflight can fetch a promised pointer' '
+	test_when_finished stop_executor_server &&
+	restart_server batch-checkout &&
+	git -C mixed-blobs config uploadpack.allowFilter true &&
+	git -C mixed-blobs config uploadpack.allowAnySHA1InWant true &&
+	git clone --no-local --no-checkout --filter=blob:none \
+		mixed-blobs promised &&
+	(
+		cd promised &&
+		policy="$TRASH_DIRECTORY/policy-ipc-mat-takeover.json" &&
+		workers=1 &&
+		git checkout -f base &&
+		oid=$(git rev-parse origin/mixed:c.bin) &&
+		test_must_fail git --no-lazy-fetch cat-file -e "$oid" &&
+		GIT_NO_LAZY_FETCH=1 test_expect_code 128 \
+			trace_checkout -f origin/mixed 2>err &&
+		grep "failed to read blob" err &&
+		test_path_is_missing d.txt &&
+		trace_checkout -f origin/mixed &&
+		grep materialized-by-textil-batch c.bin &&
+		git --no-lazy-fetch cat-file -e "$oid"
+	)
+'
+
 # === Checkin convert phase tests ===
 
 test_expect_success 'setup: policy for lfs checkin_convert takeover' '

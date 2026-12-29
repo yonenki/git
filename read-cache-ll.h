@@ -26,6 +26,7 @@ struct cache_entry {
 	unsigned int ce_flags;
 	unsigned int mem_pool_allocated;
 	unsigned int textil_worktree_absent : 1; /* transient verify_absent proof */
+	unsigned int textil_lfs_classified : 1; /* only during CE_UPDATE */
 	unsigned int ce_namelen;
 	unsigned int index;	/* for link extension */
 	struct object_id oid;

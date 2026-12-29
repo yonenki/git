@@ -51,41 +51,6 @@ int textil_checkout_replaced_mtime(const struct checkout *state,
 	return 1;
 }
 
-/*
- * Materialize a single takeover output that has no wave source: a native
- * placeholder installed on the exact still-open output, or the single-item
- * IPC fallback for a checkout outside a preflight wave.
- */
-int textil_ext_materialize_to_fd(const char *ce_name,
-					const struct object_id *ce_oid,
-					const char *attr_filter,
-					const struct textil_ext_eval_result *eval_result,
-					int out_fd,
-					const struct textil_ext_output_index *output_index,
-					struct strbuf *err)
-{
-	{
-		int installed = textil_ext_try_install_placeholder(
-			ce_name, ce_oid, attr_filter, eval_result, out_fd,
-			output_index, err);
-		if (installed)
-			return installed;
-	}
-
-	/* cache miss: 単発の checkout（wave 外）向け single-item fallback */
-	{
-		struct strbuf main_wt = STRBUF_INIT;
-		int ret;
-
-		textil_ext_resolve_worktree_root(&main_wt);
-		ret = textil_ext_materialize_one_to_fd(
-			ce_name, ce_oid, attr_filter, eval_result,
-			main_wt.buf, out_fd, err);
-		strbuf_release(&main_wt);
-		return ret;
-	}
-}
-
 static void create_directories(const char *path, int path_len,
 			       const struct checkout *state)
 {
@@ -384,16 +349,17 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 
 	if (ce_mode_s_ifmt == S_IFREG) {
 		struct stream_filter *filter;
-		struct textil_ext_eval_result ext_result;
+		struct textil_ext_checkout_candidate candidate = { 0 };
+		struct strbuf pointer_err = STRBUF_INIT;
+		int takeover = textil_ext_prepare_checkout(
+			state->textil_wave, ce, ca, &candidate, &pointer_err);
 
-		textil_ext_evaluate_for_checkout(
-			conv_attrs_filter_name(ca), 1, &ext_result);
-
-		if (ext_result.matched &&
-		    ext_result.action == TEXTIL_ACTION_TAKEOVER &&
-		    textil_ext_identity_conversion(ca)) {
-			struct strbuf pointer_err = STRBUF_INIT;
-			int is_pointer = 0;
+		if (takeover < 0) {
+			error("%s", pointer_err.buf);
+			strbuf_release(&pointer_err);
+			return -1;
+		}
+		if (takeover) {
 			struct strbuf mat_err = STRBUF_INIT;
 			int out_fd;
 			struct tempfile *temp_output = NULL;
@@ -407,9 +373,7 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 			 * Placeholders and wave misses keep the exact-output
 			 * temporary below.
 			 */
-			const struct textil_ext_source *source =
-				textil_ext_materialize_cache_lookup(
-					ce->name, oid_to_hex(&ce->oid));
+			const struct textil_ext_source *source = candidate.source;
 
 			if (source) {
 				out_fd = open_output_fd(path, ce, to_tempfile);
@@ -425,17 +389,6 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 				goto finish;
 			}
 
-			if (textil_ext_blob_oid_is_lfs_pointer(&ce->oid,
-							       &is_pointer,
-							       &pointer_err)) {
-				error("%s", pointer_err.buf);
-				strbuf_release(&pointer_err);
-				return -1;
-			}
-			strbuf_release(&pointer_err);
-			if (!is_pointer)
-				goto no_takeover;
-
 			if (to_tempfile) {
 				out_fd = open_output_fd(path, ce, 1);
 				output_path = path;
@@ -447,6 +400,7 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 			}
 			if (out_fd < 0) {
 				error_errno("unable to create file %s", path);
+				free(candidate.local_hex);
 				strbuf_release(&mat_err);
 				return -1;
 			}
@@ -461,11 +415,9 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 						textil_checkout_replaced_mtime(
 							state, ce, &output_index.replaced_mtime_sec);
 				mat_rc = textil_ext_materialize_to_fd(
-				    ce->name, &ce->oid,
-				    conv_attrs_filter_name(ca),
-				    &ext_result,
-				    out_fd, &output_index,
-				    &mat_err);
+					state->textil_wave, ce, ca, &candidate,
+					out_fd, &output_index, &mat_err);
+				free(candidate.local_hex);
 				if (mat_rc < 0) {
 					error("%s", mat_err.buf);
 					if (to_tempfile) {
@@ -495,8 +447,6 @@ static int write_entry(struct cache_entry *ce, char *path, struct conv_attrs *ca
 			strbuf_release(&mat_err);
 			goto finish;
 		}
-
-no_takeover:
 
 		filter = get_stream_filter_ca(ca, &ce->oid);
 		if (filter &&

@@ -47,6 +47,19 @@ static struct tr2_counter_metadata tr2_counter_metadata[TRACE2_NUMBER_OF_COUNTER
 		.want_per_thread_events = 0,
 	},
 
+	[TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_BLOB_READS] = {
+		.category = "textil-ext",
+		.name = "checkout_blob_reads",
+	},
+	[TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_BLOB_BYTES] = {
+		.category = "textil-ext",
+		.name = "checkout_blob_bytes",
+	},
+	[TRACE2_COUNTER_ID_TEXTIL_CHECKOUT_SKIPPED_BLOB_BYTES] = {
+		.category = "textil-ext",
+		.name = "checkout_skipped_blob_bytes",
+	},
+
 	/* Add additional metadata before here. */
 };
 

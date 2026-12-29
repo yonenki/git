@@ -112,6 +112,7 @@ static inline struct cache_entry *mem_pool__ce_alloc(struct mem_pool *mem_pool, 
 	ce = mem_pool_alloc(mem_pool, cache_entry_size(len));
 	ce->mem_pool_allocated = 1;
 	ce->textil_worktree_absent = 0;
+	ce->textil_lfs_classified = 0;
 	return ce;
 }
 

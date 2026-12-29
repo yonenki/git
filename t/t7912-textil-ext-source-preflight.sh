@@ -103,7 +103,9 @@ test_expect_success 'checkout mixed source pointers and non-pointers' '
 		git checkout main &&
 		git config filter.p4.smudge "echo p4-smudged; cat >/dev/null" &&
 		git config filter.svn.smudge "echo svn-smudged; cat >/dev/null" &&
-		run_with_policy git checkout pointers
+		run_with_policy env GIT_TRACE2_EVENT_NESTING=10 \
+			GIT_TRACE2_EVENT="$TRASH_DIRECTORY/odb.trace" \
+			git checkout pointers
 	)
 '
 
@@ -119,6 +121,15 @@ test_expect_success 'svn pointer appears once in preflight with its rule and fil
 	test_line_count = 1 svn-requests &&
 	grep "> rule_id=svn-takeover$" "$PACKET_LOG" &&
 	grep "> attr_filter=svn$" "$PACKET_LOG"
+'
+
+test_expect_success 'source size limit excludes the oversized body' '
+	grep "\"name\":\"checkout_blob_reads\"" odb.trace >reads &&
+	test_line_count = 1 reads &&
+	grep "\"count\":6}" reads &&
+	grep "\"name\":\"checkout_skipped_blob_bytes\"" odb.trace >skipped &&
+	test_line_count = 1 skipped &&
+	grep "\"count\":1025}" skipped
 '
 
 test_expect_success '1024-byte source prefix is selected without validating its body' '
