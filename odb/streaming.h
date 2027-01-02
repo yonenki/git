@@ -6,7 +6,6 @@
 
 #include "object.h"
 #include "odb.h"
-#include "git-zlib.h"
 
 struct object_database;
 struct odb_stream;
@@ -36,10 +35,6 @@ struct odb_stream *odb_stream_from_object(struct object_database *odb,
 					  const struct object_id *oid,
 					  struct stream_filter *filter);
 
-/* Internal dependency reads must not apply refs/replace to a delta base. */
-struct odb_stream *odb_stream_from_object_raw(struct object_database *odb,
-					      const struct object_id *oid);
-
 /*
  * Create a new object stream for the given file descriptor. This can be used
  * to, for example, stream an object into the object database. This function
@@ -60,24 +55,6 @@ int odb_stream_close(struct odb_stream *stream);
  * the stream fails.
  */
 ssize_t odb_stream_read(struct odb_stream *stream, void *buf, size_t len);
-
-/*
- * Bounded compressed-file input shared by loose and packed object streams.
- * The caller owns fd; no mapped window or payload-sized allocation is retained.
- */
-struct odb_inflate_reader {
-	git_zstream z;
-	int fd;
-	int status;
-	off_t pos, end;
-	unsigned char input[16384];
-};
-
-void odb_inflate_reader_init(struct odb_inflate_reader *reader, int fd,
-			     off_t offset, off_t end);
-ssize_t odb_inflate_reader_read(struct odb_inflate_reader *reader, void *buf,
-				size_t len);
-void odb_inflate_reader_release(struct odb_inflate_reader *reader);
 
 /*
  * Look up the object by its ID and write the full contents to the file
